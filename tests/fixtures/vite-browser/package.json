@@ -1,0 +1,7 @@
+{
+  "name": "wicket-vite-browser-fixture",
+  "private": true,
+  "type": "module",
+  "scripts": { "dev": "node dev.mjs" },
+  "devDependencies": { "vite": "6.4.6" }
+}

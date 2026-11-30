@@ -1,0 +1,144 @@
+//! Darwin spawn attributes make descriptor inheritance opt-in, even when
+//! another program starts wicket with live descriptors for files or sockets.
+use anyhow::{Context, Result};
+use nix::errno::Errno;
+use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, PosixSpawnFlags, posix_spawn};
+use nix::sys::signal::{SigSet, SigmaskHow, Signal, kill};
+use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+use nix::unistd::Pid;
+use signal_hook::iterator::Signals;
+use std::ffi::{CString, OsString};
+use std::io::{self, IsTerminal};
+use std::os::unix::ffi::OsStrExt;
+
+const SANDBOX: &str = "/usr/bin/sandbox-exec";
+
+fn strings(values: impl IntoIterator<Item = OsString>) -> Result<Vec<CString>> {
+    values
+        .into_iter()
+        .map(|s| Ok(CString::new(s.as_bytes())?))
+        .collect()
+}
+
+pub fn run(args: Vec<OsString>, env: Vec<OsString>) -> Result<u8> {
+    run_listeners(args, env, &[])
+}
+
+pub fn run_listeners(
+    args: Vec<OsString>,
+    env: Vec<OsString>,
+    listeners: &[std::net::TcpListener],
+) -> Result<u8> {
+    use std::os::fd::{AsFd, AsRawFd};
+    let argv = strings(std::iter::once(SANDBOX.into()).chain(args))?;
+    let envp = strings(env)?;
+    let mut actions = PosixSpawnFileActions::init()?;
+    for fd in 0..=2 {
+        actions.add_dup2(fd, fd)?;
+    }
+    // Relocate sources above every child destination before emitting dup2s.
+    let mut sources = Vec::new();
+    for (i, l) in listeners.iter().enumerate() {
+        let copy = rustix::io::fcntl_dupfd_cloexec(l.as_fd(), 3 + listeners.len() as i32)?;
+        actions.add_dup2(copy.as_raw_fd(), 3 + i as i32)?;
+        sources.push(copy);
+    }
+    let mut flags = PosixSpawnFlags::from_bits_retain(nix::libc::POSIX_SPAWN_CLOEXEC_DEFAULT)
+        | PosixSpawnFlags::POSIX_SPAWN_SETSIGMASK
+        | PosixSpawnFlags::POSIX_SPAWN_SETSIGDEF;
+    let mut attr = PosixSpawnAttr::init()?;
+    // Keep interactive commands in the terminal's foreground process group.
+    // In headless environments, relay cancellation to the command's group.
+    let headless =
+        !(io::stdin().is_terminal() || io::stdout().is_terminal() || io::stderr().is_terminal());
+    if headless {
+        flags |= PosixSpawnFlags::POSIX_SPAWN_SETPGROUP;
+        attr.set_pgroup(Pid::from_raw(0))?;
+    }
+    let watched = [
+        Signal::SIGCHLD,
+        Signal::SIGINT,
+        Signal::SIGTERM,
+        Signal::SIGHUP,
+        Signal::SIGQUIT,
+    ];
+    let signals = Signals::new(watched.map(|s| s as i32))?;
+    let mut events = SigSet::empty();
+    for signal in watched {
+        events.add(signal);
+    }
+    let mut defaults = events;
+    defaults.add(Signal::SIGPIPE);
+    attr.set_sigdefault(&defaults)?;
+    attr.set_flags(flags)?;
+    with_unblocked_signals(&events, |previous| {
+        attr.set_sigmask(previous)?;
+        let child = posix_spawn(SANDBOX, &actions, &attr, &argv, &envp)
+            .context("start /usr/bin/sandbox-exec")?;
+        drop(sources);
+        wait_for_child(child, headless, signals)
+    })
+}
+
+// Signal masks belong to the calling thread. A later launch must inherit the
+// caller's original mask, including after a failed spawn.
+fn with_unblocked_signals<T>(events: &SigSet, run: impl FnOnce(&SigSet) -> Result<T>) -> Result<T> {
+    let previous = events.thread_swap_mask(SigmaskHow::SIG_UNBLOCK)?;
+    let result = run(&previous);
+    previous
+        .thread_set_mask()
+        .context("restore launcher signal mask")?;
+    result
+}
+
+fn wait_for_child(child: Pid, headless: bool, mut signals: Signals) -> Result<u8> {
+    let target = if headless {
+        Pid::from_raw(-child.as_raw())
+    } else {
+        child
+    };
+    let mut notices = signals.forever();
+    loop {
+        match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::Exited(_, status)) => return Ok(status as u8),
+            Ok(WaitStatus::Signaled(_, signal, _)) => return Ok(128 + signal as u8),
+            Err(Errno::EINTR) => continue,
+            Err(error) => return Err(error.into()),
+            _ => {}
+        }
+        let notice = notices.next().context("signal monitor closed")?;
+        let signal = Signal::try_from(notice)?;
+        if signal != Signal::SIGCHLD {
+            match kill(target, signal) {
+                Ok(()) | Err(Errno::ESRCH) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restores_the_callers_signal_mask_after_success_and_error() {
+        std::thread::spawn(|| {
+            let mut watched = SigSet::empty();
+            watched.add(Signal::SIGTERM);
+            watched.thread_block().unwrap();
+            for success in [true, false] {
+                let result = with_unblocked_signals(&watched, |previous| {
+                    assert!(previous.contains(Signal::SIGTERM));
+                    assert!(!SigSet::thread_get_mask()?.contains(Signal::SIGTERM));
+                    anyhow::ensure!(success, "test error");
+                    Ok(())
+                });
+                assert_eq!(result.is_ok(), success);
+                assert!(SigSet::thread_get_mask().unwrap().contains(Signal::SIGTERM));
+            }
+        })
+        .join()
+        .unwrap();
+    }
+}

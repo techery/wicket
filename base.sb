@@ -1,0 +1,34 @@
+(version 1)
+(deny default)
+(import "/System/Library/Sandbox/Profiles/dyld-support.sb")
+
+(allow process-fork)
+(allow signal process-info* (target same-sandbox))
+
+; Runtime files on the sealed OS volume. /System/Volumes/Data contains
+; user homes, so a recursive grant on /System would be too broad.
+(allow file-read* file-map-executable process-exec
+    (subpath "/bin") (subpath "/sbin")
+    (subpath "/usr/bin") (subpath "/usr/sbin") (subpath "/usr/lib")
+    (subpath "/usr/libexec") (subpath "/usr/share")
+    (subpath "/System/Library")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS/usr/lib"))
+(allow file-read-metadata
+    (literal "/") (literal "/tmp") (literal "/var") (literal "/etc")
+    (literal "/System/Cryptexes/OS"))
+(allow file-read*
+    (literal "/private/var/select/sh")
+    (literal "/dev/urandom") (literal "/dev/random")
+    (literal "/dev/null") (literal "/dev/zero"))
+(allow file-write-data (literal "/dev/null") (literal "/dev/zero"))
+(allow sysctl-read
+    (sysctl-name-prefix "hw.") (sysctl-name-prefix "machdep.cpu.")
+    (sysctl-name "kern.hostname") (sysctl-name "kern.argmax") (sysctl-name "kern.ostype")
+    (sysctl-name "kern.osrelease") (sysctl-name "kern.osversion")
+    (sysctl-name "kern.osproductversion") (sysctl-name "kern.version")
+    (sysctl-name "kern.maxfilesperproc") (sysctl-name "kern.usrstack64"))
+(allow file-read* file-map-executable process-exec (subpath (param "PROJECT")) (subpath (param "SCRATCH")))
+(allow file-write* (subpath (param "SCRATCH")))
+(allow file-read-metadata
+    (path-ancestors (param "PROJECT")) (path-ancestors (param "SCRATCH")))

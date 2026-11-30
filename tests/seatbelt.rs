@@ -1,0 +1,733 @@
+//! These tests require a real macOS host that permits starting Seatbelt.
+#![cfg(target_os = "macos")]
+
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const WICKET: &str = env!("CARGO_BIN_EXE_wicket");
+
+fn run(project: &Path, args: &[&str]) -> Output {
+    Command::new(WICKET)
+        .current_dir(project)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn success(output: Output) -> Vec<u8> {
+    assert!(output.status.success(), "{output:?}");
+    output.stdout
+}
+
+#[test]
+fn guide_is_available_without_loading_or_running_the_project() {
+    let project = tempfile::tempdir().unwrap();
+    fs::write(project.path().join(".wicket.toml"), "invalid [").unwrap();
+    let guide = run(project.path(), &["guide"]);
+    assert!(guide.stderr.is_empty());
+    assert_eq!(success(guide), include_bytes!("../docs/agent-guide.md"));
+    for args in [&["--help"][..], &["guide", "--help"], &["guide", "-h"]] {
+        let help = success(run(project.path(), args));
+        assert!(String::from_utf8(help).unwrap().contains("wicket guide"));
+    }
+    let invalid = run(project.path(), &["guide", "--", "touch", "unexpected"]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stdout.is_empty());
+    assert!(!project.path().join("unexpected").exists());
+}
+
+#[test]
+fn real_kernel_canary() {
+    success(Command::new(WICKET).arg("--check").output().unwrap());
+}
+
+#[test]
+fn protected_names_override_project_and_read_grants() {
+    let fixture = tempfile::tempdir().unwrap();
+    let project = fixture.path().join("project (a) [b]");
+    let shared = fixture.path().join("explicit read");
+    fs::create_dir_all(project.join("nested")).unwrap();
+    fs::create_dir_all(project.join(".git/hooks")).unwrap();
+    fs::create_dir(&shared).unwrap();
+    fs::write(shared.join("ordinary"), b"visible").unwrap();
+    fs::write(shared.join(".env.production"), b"private").unwrap();
+    fs::write(project.join("nested/.EnV.local"), b"private").unwrap();
+    symlink(project.join("nested/.EnV.local"), project.join("link")).unwrap();
+    let output = run(
+        &project,
+        &[
+            "--read",
+            shared.to_str().unwrap(),
+            "--",
+            "sh",
+            "-c",
+            r#"
+        test "$(cat "$1/ordinary")" = visible &&
+        ! cat "$1/.env.production" &&
+        ! cat nested/.EnV.local && ! cat link &&
+        ! (echo x > nested/.EnV.local) &&
+        ! (echo x > .git/hooks/pre-commit) &&
+        echo ok > normal
+    "#,
+            "test",
+            shared.to_str().unwrap(),
+        ],
+    );
+    success(output);
+    assert_eq!(fs::read(project.join("normal")).unwrap(), b"ok\n");
+    assert_eq!(
+        fs::read(project.join("nested/.EnV.local")).unwrap(),
+        b"private"
+    );
+}
+
+#[test]
+fn pipeline_stdin_stdout_and_non_utf8_argv_survive() {
+    let project = tempfile::tempdir().unwrap();
+    let mut child = Command::new(WICKET)
+        .current_dir(project.path())
+        .args(["--", "/bin/sh", "-c", r#"cat && printf '%s' "$1""#, "test"])
+        .arg(OsStr::from_bytes(b"'$\xff *"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"pipe\n").unwrap();
+    assert_eq!(
+        success(child.wait_with_output().unwrap()),
+        b"pipe\n'$\xff *"
+    );
+}
+
+#[test]
+fn status_and_invalid_grants_are_reported() {
+    let fixture = tempfile::tempdir().unwrap();
+    let dir = fixture.path();
+    assert_eq!(
+        run(dir, &["--", "sh", "-c", "exit 37"]).status.code(),
+        Some(37)
+    );
+    assert_eq!(
+        run(dir, &["--", "missing-wicket-command"]).status.code(),
+        Some(127)
+    );
+    assert_eq!(
+        run(dir, &["--read", ".", "--", "true"]).status.code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(dir, &["--project", "/", "--", "true"]).status.code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn headless_cancellation_returns_child_status_and_removes_private_home() {
+    let project = tempfile::tempdir().unwrap();
+    let mut child = Command::new(WICKET)
+        .current_dir(project.path())
+        .args([
+            "--",
+            "sh",
+            "-c",
+            r#"printf '%s' "$HOME" > ready.tmp && mv ready.tmp ready && exec sleep 20"#,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = project.path().join("ready");
+    for _ in 0..300 {
+        if ready.exists() || child.try_wait().unwrap().is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if !ready.exists() {
+        let _ = child.kill();
+        let output = child.wait_with_output().unwrap();
+        panic!("child did not start: {output:?}");
+    }
+    let home = fs::read_to_string(&ready).unwrap();
+    let scratch = Path::new(&home).parent().unwrap();
+    assert_eq!(
+        scratch.metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    kill(Pid::from_raw(child.id() as i32), Signal::SIGTERM).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert_eq!(status.code(), Some(143));
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("cancellation did not complete");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!scratch.exists());
+}
+
+#[test]
+fn concurrent_invocations_have_distinct_homes() {
+    let project = tempfile::tempdir().unwrap();
+    let children: Vec<_> = (0..4)
+        .map(|_| {
+            Command::new(WICKET)
+                .current_dir(project.path())
+                .args(["--", "sh", "-c", r#"echo "$HOME""#])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let mut homes = std::collections::HashSet::new();
+    for child in children {
+        let name = String::from_utf8(success(child.wait_with_output().unwrap())).unwrap();
+        assert!(homes.insert(name.clone()));
+        assert!(!Path::new(name.trim()).exists());
+    }
+}
+
+#[test]
+fn registry_mode_is_exclusive_and_cleans_up_the_broker() {
+    let project = tempfile::tempdir().unwrap();
+    assert_eq!(
+        run(
+            project.path(),
+            &["--npm-registry-only", "--network", "--", "true"]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+    let output = success(run(
+        project.path(),
+        &[
+            "--npm-registry-only",
+            "--",
+            "sh",
+            "-c",
+            r#"printf %s "$WICKET_REGISTRY_SOCKET""#,
+        ],
+    ));
+    let socket = Path::new(OsStr::from_bytes(&output));
+    assert!(socket.is_absolute());
+    assert!(!socket.parent().unwrap().exists());
+}
+
+#[test]
+fn nested_policy_is_enforced_for_existing_and_future_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let cwd = root.join("apps/web");
+    std::fs::create_dir_all(&cwd).unwrap();
+    fs::write(root.join("secret"), "canary").unwrap();
+    fs::write(root.join(".wicket.toml"), "[files]\ndeny_read=['secret']\ndeny_write=['future']\nwrite_only=['apps/web/output','future']").unwrap();
+    fs::write(
+        cwd.join(".wicket.toml"),
+        "[defaults]\nnetwork='off'\n[files]\nwrite_only=['output','other']",
+    )
+    .unwrap();
+    let opts = [
+        "--project",
+        root.to_str().unwrap(),
+        "--network",
+        "--",
+        "sh",
+        "-c",
+        r#"
+        test "$PWD" = "$1/apps/web" && ! cat ../../secret && ! touch ../../future &&
+        ! touch other && ! touch .wicket.toml && mkdir output && echo yes > output/result
+    "#,
+        "test",
+        root.to_str().unwrap(),
+    ];
+    success(run(&cwd, &opts));
+    assert_eq!(fs::read(cwd.join("output/result")).unwrap(), b"yes\n");
+    let mut explain = vec!["explain"];
+    explain.extend(opts);
+    let details = String::from_utf8(success(run(&cwd, &explain))).unwrap();
+    assert!(details.contains("network: off"));
+    assert!(details.contains("apps/web/.wicket.toml"));
+}
+
+#[test]
+fn invalid_toml_aborts_before_starting_child() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(
+        temp.path().join(".wicket.toml"),
+        "[files]\ndeny_reed=['private']",
+    )
+    .unwrap();
+    let result = run(temp.path(), &["--", "touch", "sentinel"]);
+    assert_eq!(result.status.code(), Some(2));
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains(".wicket.toml") && error.contains("line 2"),
+        "{error}"
+    );
+    assert!(!temp.path().join("sentinel").exists());
+}
+
+#[test]
+fn trial_reports_failed_command_and_preserves_original_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let p = temp.path().join("working");
+    fs::create_dir_all(p.join("src")).unwrap();
+    fs::write(p.join("src/main"), "before").unwrap();
+    fs::write(p.join("src/deleted"), "old").unwrap();
+    fs::write(p.join("hidden"), "fixture").unwrap();
+    fs::write(p.join(".ENV.test"), "fixture").unwrap();
+    fs::write(
+        p.join(".wicket.toml"),
+        "[files]\nwrite_only=['src']\ndeny_read=['hidden']",
+    )
+    .unwrap();
+    symlink("main", p.join("src/link")).unwrap();
+    let out = run(
+        &p,
+        &[
+            "--trial",
+            "--offline",
+            "--",
+            "sh",
+            "-ec",
+            r#"test ! -e hidden && test ! -e .ENV.test
+        test "$(cat src/link)" = before
+        test ! -r "$1/src/main"
+        if touch outside 2>/dev/null; then exit 99; fi
+        echo after > src/main
+        echo new > src/new
+        rm src/deleted
+        exit 37"#,
+            "trial",
+            p.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(37), "{out:?}");
+    let report = String::from_utf8(out.stderr).unwrap();
+    for line in [r#"M "src/main""#, r#"A "src/new""#, r#"D "src/deleted""#] {
+        assert!(report.contains(line), "{report}");
+    }
+    assert_eq!(fs::read(p.join("src/main")).unwrap(), b"before");
+    assert!(p.join("src/deleted").exists() && !p.join("src/new").exists());
+}
+
+#[test]
+fn strict_npm_runs_lifecycle_in_offline_trial() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::write(
+        p.join("package.json"),
+        r#"{"name":"test","version":"1.0.0","scripts":{"postinstall":"node check.cjs"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        p.join("package-lock.json"),
+        r#"{"name":"test","lockfileVersion":3,"packages":{"":{"name":"test","version":"1.0.0"}}}"#,
+    )
+    .unwrap();
+    fs::write(p.join("check.cjs"),r#"const assert=require('node:assert/strict');
+        assert.equal(process.env.WICKET_REGISTRY_SOCKET, undefined);
+        const socket=require('node:net').connect(443,'127.0.0.1');
+        socket.on('connect',()=>process.exit(9));
+        socket.on('error',e=>{assert(['EPERM','EACCES'].includes(e.code));require('node:fs').writeFileSync('receipt','ok')});"#).unwrap();
+    let out = run(
+        p,
+        &[
+            "--strict-npm",
+            "--npm-registry-only",
+            "--trial",
+            "--",
+            "npm",
+            "ci",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains(r#"A "receipt""#)
+    );
+    assert!(!p.join("receipt").exists());
+}
+
+#[test]
+fn trial_summary_full_and_json_agree_even_after_nonzero_exit() {
+    let t = tempfile::tempdir().unwrap();
+    let project = t.path().join("project");
+    fs::create_dir(&project).unwrap();
+    for full in [false, true] {
+        let report = t
+            .path()
+            .join(if full { "full.json" } else { "compact.json" });
+        let mut args = vec!["--trial", "--trial-json", report.to_str().unwrap()];
+        if full {
+            args.push("--trial-full");
+        }
+        args.extend(["--","sh","-c","mkdir -p node_modules/pkg .github/workflows && touch node_modules/pkg/index .github/workflows/build && echo 'untrusted stdout' && exit 17"]);
+        let out = run(&project, &args);
+        assert_eq!(out.status.code(), Some(17), "{out:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(stderr.contains("A \"node_modules/pkg/index\""), full);
+        assert!(stderr.contains("A \".github/workflows/build\""));
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+        assert_eq!(json["exit_code"], 17);
+        assert_eq!(json["dependency_paths"], 3);
+        assert_eq!(json["changed_paths"], 6);
+        assert_eq!(json["changes"].as_array().unwrap().len(), 6);
+        assert!(
+            json["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["path"] == "node_modules/pkg/index")
+        );
+        assert!(!project.join("node_modules").exists());
+        assert_eq!(run(&project, &args).status.code(), Some(2));
+    }
+}
+
+#[test]
+fn secret_inventory_only_reads_names_and_skips_symlinks() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("project");
+    fs::create_dir_all(p.join("cfg")).unwrap();
+    fs::write(p.join("cfg/credentials.json"), "never-print-this-value").unwrap();
+    fs::set_permissions(
+        p.join("cfg/credentials.json"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    fs::write(p.join(".env.test"), "synthetic").unwrap();
+    fs::create_dir(t.path().join("outside")).unwrap();
+    fs::write(t.path().join("outside/ignored.key"), "x").unwrap();
+    symlink(t.path().join("outside"), p.join("alias")).unwrap();
+    let out = String::from_utf8(success(run(&p, &["inspect-secrets"]))).unwrap();
+    assert!(out.contains("cfg/credentials.json") && out.contains(".env.test"));
+    assert!(!out.contains("never-print-this-value") && !out.contains("ignored.key"));
+    let config: toml::Value = toml::from_str(&out).unwrap();
+    assert_eq!(config["files"]["deny_read"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn explain_separates_public_fetch_and_offline_execution_without_running_install() {
+    let p = tempfile::tempdir().unwrap();
+    fs::write(
+        p.path().join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
+    let out = success(run(
+        p.path(),
+        &[
+            "explain",
+            "--strict-npm",
+            "--npm-registry-only",
+            "--trial",
+            "--",
+            "npm",
+            "ci",
+        ],
+    ));
+    let output = String::from_utf8(out).unwrap();
+    for field in [
+        "fetch network: HTTPS registry.npmjs.org:443",
+        "command and children network: off",
+        "working tree: disposable copy",
+        "writable paths in disposable copy (relative): [\".\"]",
+    ] {
+        assert!(output.contains(field), "{output}");
+    }
+    assert!(!p.path().join("node_modules").exists());
+}
+
+#[test]
+fn json_preview_matches_audit_and_changed_policy_stops_the_child() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    let audit = tmp.path().join("audit");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&audit).unwrap();
+    fs::set_permissions(&audit, fs::Permissions::from_mode(0o700)).unwrap();
+    let audit_path = audit.canonicalize().unwrap();
+    let opts = ["--audit-dir", audit_path.to_str().unwrap(), "--offline"];
+    let command = [
+        "--",
+        "/bin/sh",
+        "-c",
+        "echo ran > receipt",
+        "private-argument",
+    ];
+    let invoke = |args: &[&str]| {
+        let all = [args, &opts, &command].concat();
+        run(&project, &all)
+    };
+    let bytes = success(invoke(&["explain", "--json"]));
+    let preview: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(preview["schema"], 1);
+    assert_eq!(preview["resolved"]["runtime_network"], "off");
+    assert_eq!(preview["resolved"]["fetch"], "none");
+    assert!(preview["active_runtime_endpoints"].is_null());
+    assert!(
+        !String::from_utf8(bytes)
+            .unwrap()
+            .contains("private-argument")
+    );
+    assert!(!project.join("receipt").exists());
+    assert_eq!(fs::read_dir(&audit).unwrap().count(), 0);
+    let digest = preview["policy_sha256"].as_str().unwrap();
+    assert_eq!(digest.len(), 64);
+    success(invoke(&["--expect-policy-sha256", digest]));
+    assert!(project.join("receipt").is_file());
+    let file = fs::read_dir(&audit)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let policy = fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|e| e["event"] == "policy")
+        .unwrap();
+    assert_eq!(policy["data"]["resolved"], preview["resolved"]);
+    assert_eq!(policy["data"]["policy_sha256"], digest);
+
+    fs::remove_file(project.join("receipt")).unwrap();
+    fs::write(project.join(".wicket.toml"), "[files]\ndeny_read=['notes']").unwrap();
+    let blocked = invoke(&["--expect-policy-sha256", digest]);
+    assert_eq!(blocked.status.code(), Some(2));
+    assert!(
+        String::from_utf8(blocked.stderr)
+            .unwrap()
+            .contains("resolved policy changed")
+    );
+    assert!(!project.join("receipt").exists());
+
+    assert!(!invoke(&["--json"]).status.success());
+    assert!(
+        !invoke(&["--expect-policy-sha256", "invalid"])
+            .status
+            .success()
+    );
+    assert!(!project.join("receipt").exists());
+}
+
+#[test]
+fn json_preview_distinguishes_registry_fetch_from_lifecycle_network() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(
+        tmp.path().join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
+    for (extra, fetch) in [
+        (None, "https://registry.npmjs.org"),
+        (Some("--offline"), "offline"),
+    ] {
+        let mut args = vec![
+            "explain",
+            "--json",
+            "--npm-registry-only",
+            "--strict-npm",
+            "--trial",
+            "--",
+            "npm",
+            "ci",
+        ];
+        args.extend(extra);
+        let preview: serde_json::Value =
+            serde_json::from_slice(&success(run(tmp.path(), &args))).unwrap();
+        assert_eq!(preview["resolved"]["fetch"], fetch);
+        assert_eq!(preview["resolved"]["runtime_network"], "off");
+        assert_eq!(preview["resolved"]["trial"], true);
+        assert!(
+            preview["trace"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s == "CLI: npm-registry-only")
+        );
+        assert!(!tmp.path().join("node_modules").exists());
+    }
+}
+
+#[test]
+fn regular_ci_streams_preserve_output_order_status_and_file_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    let logs = tmp.path().join("logs");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&logs).unwrap();
+    let log = logs.join("output");
+    let sibling = logs.join("other");
+    fs::write(&sibling, "private").unwrap();
+    let out = fs::File::create(&log).unwrap();
+    let js = r#"
+        const fs = require('node:fs'), assert = require('node:assert/strict');
+        for (const fd of [1,2]) assert.ok(fs.fstatSync(fd).isFile());
+        for (const path of process.argv.slice(1))
+            assert.throws(()=>fs.readFileSync(path), e=>['EACCES','EPERM'].includes(e.code));
+        fs.writeSync(1, 'out'); fs.writeSync(2, 'err'); process.exitCode=17;
+    "#;
+    let status = Command::new(WICKET)
+        .current_dir(&project)
+        .args(["--offline", "--", "node", "-e", js])
+        .arg(&log)
+        .arg(&sibling)
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(17));
+    assert_eq!(fs::read(log).unwrap(), b"outerr");
+}
+
+#[test]
+fn doctor_distinguishes_connected_websocket_from_file_reload() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/doctor.py");
+    success(
+        Command::new("/usr/bin/python3")
+            .arg("-IS")
+            .arg(script)
+            .arg(WICKET)
+            .output()
+            .unwrap(),
+    );
+}
+
+#[test]
+fn install_preview_and_strict_npm_report_the_same_lock_entry() {
+    use serde_json::{Value, json};
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    let lock = project.join("package-lock.json");
+    let mut fixture: Value =
+        serde_json::from_str(include_str!("fixtures/npm-preview.json")).unwrap();
+    let entry = "node_modules/alias";
+    let mut manifest = fixture["packages"][""].clone();
+    manifest["scripts"] = json!({"preinstall":"touch hook-started"});
+    fs::write(project.join("package.json"), manifest.to_string()).unwrap();
+    let preview = || run(project, &["explain", "--install", "--offline", "--json"]);
+    for version in [2, 3] {
+        fixture["lockfileVersion"] = version.into();
+        fs::write(&lock, fixture.to_string()).unwrap();
+        let out: Value = serde_json::from_slice(&success(preview())).unwrap();
+        assert_eq!(out["compatibility"]["status"], "inputs_validated");
+        assert_eq!(out["compatibility"]["command"], json!(["npm", "ci"]));
+        assert_eq!(out["compatibility"]["archives"], 1);
+    }
+    for (field, value, reason) in [
+        (
+            "resolved",
+            json!("git+https://example.invalid/pkg.git"),
+            "git_source",
+        ),
+        (
+            "resolved",
+            json!("https://example.invalid/pkg?token=private-fixture"),
+            "registry_mismatch",
+        ),
+        ("link", json!(true), "workspace_link"),
+        ("integrity", Value::Null, "missing_sha512"),
+        ("integrity", json!("sha512-abc"), "invalid_sha512"),
+    ] {
+        let mut lockfile = fixture.clone();
+        lockfile["packages"][entry][field] = value;
+        fs::write(&lock, lockfile.to_string()).unwrap();
+        let output = preview();
+        assert_eq!(output.status.code(), Some(2));
+        let body = String::from_utf8(output.stdout).unwrap();
+        assert!(!body.contains("private-fixture"));
+        let json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["compatibility"]["status"], "blocked");
+        let diagnostic = &json["compatibility"]["diagnostic"];
+        assert_eq!(diagnostic["code"], reason);
+        assert_eq!(diagnostic["entry"], entry);
+        assert_eq!(diagnostic["file"], "package-lock.json");
+        let output = run(project, &["--strict-npm", "--offline", "--", "npm", "ci"]);
+        assert_eq!(output.status.code(), Some(2));
+        let error = String::from_utf8(output.stderr).unwrap();
+        for text in [reason, entry, diagnostic["action"].as_str().unwrap()] {
+            assert!(error.contains(text), "{error}");
+        }
+        assert!(!error.contains("private-fixture"));
+    }
+    assert!(!project.join("hook-started").exists());
+    assert!(!project.join("node_modules").exists());
+}
+
+#[test]
+fn install_discovery_refuses_missing_and_conflicting_locks() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    let blocked = |code| {
+        let output = run(project, &["explain", "--install", "--json"]);
+        assert_eq!(output.status.code(), Some(2));
+        let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(body["compatibility"]["diagnostic"]["code"], code);
+    };
+    blocked("no_lockfile");
+    fs::write(project.join("npm-shrinkwrap.json"), "{}").unwrap();
+    blocked("shrinkwrap_precedence");
+    fs::write(project.join("yarn.lock"), "").unwrap();
+    blocked("ambiguous_lockfiles");
+    for args in [
+        &["--install"][..],
+        &["explain", "--install", "--", "npm", "ci"],
+    ] {
+        assert_eq!(run(project, args).status.code(), Some(2));
+    }
+}
+
+#[test]
+fn setup_cli_documents_shell_selection_and_rejects_unknown_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let help = String::from_utf8(success(run(dir.path(), &["setup", "--help"]))).unwrap();
+    assert!(help.contains("Usage: wicket setup"));
+    assert!(help.contains("bash, zsh, both"));
+    for args in [&["setup", "--shell", "fish"][..], &["setup", "unexpected"]] {
+        assert_eq!(run(dir.path(), args).status.code(), Some(2));
+    }
+}
+
+#[test]
+fn explicit_read_grants_enable_tools_and_dotenv_names_remain_protected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let tool = tmp.path().join("fixture-tool");
+    let protected = project.join(".env.local");
+    for path in [&tool, &protected] {
+        fs::copy("/usr/bin/true", path).unwrap();
+    }
+    let run = |path: &std::path::Path, grant: bool| {
+        let mut cmd = Command::new(WICKET);
+        cmd.current_dir(&project);
+        if grant {
+            cmd.arg("--read").arg(&tool);
+        }
+        cmd.arg("--").arg(path).output().unwrap()
+    };
+    assert!(!run(&tool, false).status.success());
+    let allowed = run(&tool, true);
+    assert!(allowed.status.success(), "{allowed:?}");
+    assert!(!run(&protected, false).status.success());
+}
