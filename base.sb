@@ -14,6 +14,9 @@
     (subpath "/System/Library")
     (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library")
     (subpath "/System/Volumes/Preboot/Cryptexes/OS/usr/lib"))
+; Rosetta loads this Apple-provided runtime for translated x86_64 children.
+(allow file-read* file-map-executable
+    (literal "/Library/Apple/usr/libexec/oah/libRosettaRuntime"))
 (allow file-read-metadata
     (literal "/") (literal "/tmp") (literal "/var") (literal "/etc")
     (literal "/System/Cryptexes/OS"))

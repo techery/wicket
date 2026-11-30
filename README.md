@@ -11,7 +11,16 @@ The first command lets npm and its install scripts reach the public npm registry
 
 ## Install and verify
 
-You need macOS with `/usr/bin/sandbox-exec`, Rust 1.85 or newer, and the Apple Command Line Tools to build from source. Clone the repository and install as a regular user:
+On macOS, install the universal Apple Silicon and Intel binary from Techery's Homebrew tap:
+
+```sh
+brew install techery/formulae/wicket
+wicket --check
+```
+
+If Homebrew asks you to trust the formula, run `brew trust --formula techery/formulae/wicket` and repeat the install. To update, run `brew update` and `brew upgrade wicket`. Shell wrapping is opt-in through `wicket setup`.
+
+To build from source, you need macOS with `/usr/bin/sandbox-exec`, Rust 1.85 or newer, and the Apple Command Line Tools:
 
 ```sh
 git clone https://github.com/techery/wicket.git
@@ -20,7 +29,7 @@ cargo install --locked --path . --root "$HOME/.local"
 "$HOME/.local/bin/wicket" --check
 ```
 
-The check creates disposable files and verifies that a process can write to its project and fails to read a file outside it. The examples below assume `~/.local/bin` is on your `PATH`. Run them from the directory of the project you want to protect, separate from the Wicket executable.
+The check creates disposable files and verifies that a process can write to its project and fails to read a file outside it. For a source install, add `~/.local/bin` to your `PATH`. Run them from the directory of the project you want to protect, separate from the Wicket executable.
 
 Wicket discovers Node and npm from active **mise** and **nvm** installations, with a fallback to the global mise Node installation. For another layout or a different language, pass an installation prefix containing `bin/` (for example, `wicket --toolchain /absolute/path/to/sdk -- my-tool --version`). The entire explicit prefix becomes readable. System tools such as `/bin/sh` work without a Node installation.
 

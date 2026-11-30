@@ -5,15 +5,35 @@ pub use setup::Setup;
 
 use crate::config::{Personal, literal, shim_dir};
 use anyhow::{Result, ensure};
-use std::{env, fs, os::unix::fs::symlink, path::Path};
+use std::{
+    env, fs,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+};
 
 pub fn sync(home: &Path) -> Result<()> {
     sync_wrappers(home, false)
 }
 
+// A Homebrew upgrade replaces the keg but keeps opt/wicket stable.
+fn launcher_path(executable: PathBuf) -> PathBuf {
+    let prefix = executable
+        .ancestors()
+        .nth(3)
+        .filter(|rack| rack.ends_with("Cellar/wicket") && executable.ends_with("bin/wicket"))
+        .and_then(|rack| rack.parent()?.parent());
+    if let Some(prefix) = prefix {
+        let stable = prefix.join("opt/wicket/bin/wicket");
+        if stable.canonicalize().ok().as_ref() == Some(&executable) {
+            return stable;
+        }
+    }
+    executable
+}
+
 fn sync_wrappers(home: &Path, include_launcher: bool) -> Result<()> {
     let config = Personal::load(home)?;
-    let bin = env::current_exe()?.canonicalize()?;
+    let bin = launcher_path(env::current_exe()?.canonicalize()?);
     let dir = literal(&shim_dir(home))?;
     fs::create_dir_all(&dir)?;
     for name in config
@@ -66,6 +86,28 @@ fn sync_wrappers(home: &Path, include_launcher: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::personal_dir;
+
+    #[test]
+    fn brewed_shims_follow_upgrades_only_through_the_matching_opt_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(prefix.join("opt")).unwrap();
+        let opt = prefix.join("opt/wicket");
+        let stable = opt.join("bin/wicket");
+        for version in ["1", "2"] {
+            let keg = prefix.join("Cellar/wicket").join(version);
+            fs::create_dir_all(keg.join("bin")).unwrap();
+            let binary = keg.join("bin/wicket");
+            fs::write(&binary, version).unwrap();
+            assert_eq!(launcher_path(binary.clone()), binary);
+            if version == "2" {
+                fs::remove_file(&opt).unwrap();
+            }
+            symlink(&keg, &opt).unwrap();
+            assert_eq!(launcher_path(binary), stable);
+            assert_eq!(fs::read_to_string(&stable).unwrap(), version);
+        }
+    }
 
     #[test]
     fn sync_is_idempotent_and_only_removes_its_own_disabled_links() {
