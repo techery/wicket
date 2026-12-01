@@ -1,7 +1,7 @@
 // Only the clean bootstrap can use this listener. It serves the exact public
 // names and digest-pinned archives in the lock. No client headers go upstream.
 use super::{Pin, storage};
-use crate::registry::{forward, public_tls};
+use crate::registry::forward;
 use anyhow::{Context, Result, ensure};
 use http_body_util::{BodyExt, Empty, Full, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Bytes, header, service::service_fn};
@@ -16,19 +16,26 @@ use std::{
     time::Duration,
 };
 use tokio::{runtime, sync::Semaphore, time::timeout};
-use tokio_rustls::TlsConnector;
+use wicket_net::Network;
 
 const MAX: usize = 128 * 1024 * 1024;
 struct Mirror {
     prefix: String,
     routes: BTreeMap<String, Option<String>>,
     archives: PathBuf,
-    tls: TlsConnector,
+    network: Arc<Network>,
 }
 impl Mirror {
     async fn get(&self, name: &str) -> Result<Bytes> {
         let expected = self.routes.get(name).context("unknown registry path")?;
-        cached_get(name, expected.as_deref(), &self.archives, &self.tls, true).await
+        cached_get(
+            name,
+            expected.as_deref(),
+            &self.archives,
+            &self.network,
+            true,
+        )
+        .await
     }
 }
 
@@ -43,7 +50,7 @@ pub(super) async fn cached_get(
     name: &str,
     expected: Option<&str>,
     archives: &std::path::Path,
-    tls: &TlsConnector,
+    network: &Network,
     online: bool,
 ) -> Result<Bytes> {
     let file = expected.map(|hash| archive_file(archives, name, hash));
@@ -63,7 +70,7 @@ pub(super) async fn cached_get(
     }
     ensure!(online, "public archive absent or invalid in offline cache");
     let req = Request::get(name).body(Empty::<Bytes>::new())?;
-    let response = forward(req, tls.clone()).await?;
+    let response = forward(req, network).await?;
     ensure!(
         response.status() == StatusCode::OK,
         "public registry returned {}",
@@ -154,7 +161,12 @@ async fn serve_loop(
     }
     Ok(())
 }
-pub(super) fn bootstrap<F>(pins: &[Pin], cache: PathBuf, run: F) -> Result<()>
+pub(super) fn bootstrap<F>(
+    pins: &[Pin],
+    cache: PathBuf,
+    network: Arc<Network>,
+    run: F,
+) -> Result<()>
 where
     F: FnOnce(u16, &str) -> Result<()> + Send,
 {
@@ -175,7 +187,7 @@ where
         prefix: prefix.clone(),
         routes,
         archives,
-        tls: public_tls(),
+        network,
     });
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
@@ -216,8 +228,16 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let tls = public_tls();
-        let read = || rt.block_on(cached_get(archive, Some(&hash), temp.path(), &tls, false));
+        let network = Network::public();
+        let read = || {
+            rt.block_on(cached_get(
+                archive,
+                Some(&hash),
+                temp.path(),
+                &network,
+                false,
+            ))
+        };
         assert!(read().is_err());
         fs::remove_file(&object).unwrap();
         fs::create_dir(&object).unwrap();

@@ -29,7 +29,7 @@ fn scan(fd: impl AsFd, relative: &Path, found: &mut Findings) -> Result<()> {
             continue;
         }
         let path = relative.join(OsStr::from_bytes(name.to_bytes()));
-        if lower == b".env" || lower.starts_with(b".env.") {
+        if policy::protected_name(&lower) {
             found.protected.insert(path);
             continue;
         }

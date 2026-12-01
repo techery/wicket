@@ -116,6 +116,8 @@ pub struct Plan {
     packages: Vec<Zip>,
     cache: PathBuf,
     format: String,
+    // How this machine reaches the registry.
+    network: std::sync::Arc<wicket_net::Network>,
 }
 impl Plan {
     pub fn new(home: &Path, policy: &Effective, yarn: &Yarn) -> Result<Self> {
@@ -201,6 +203,7 @@ impl Plan {
             packages,
             cache,
             format,
+            network: crate::brokers::Base::of(policy)?.network,
         })
     }
 
@@ -317,7 +320,7 @@ impl Plan {
             .prefix("wicket-yarn-ipc-")
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in("/private/tmp")?;
-        let broker = Broker::restricted(ipc, routes)?;
+        let broker = Broker::restricted(ipc, routes, self.network.clone())?;
         let reads = vec![node.to_owned(), yarn.script.clone(), broker.adapter.clone()];
         let mut args = policy::arguments(
             work,

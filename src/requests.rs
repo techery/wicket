@@ -1,6 +1,6 @@
 //! A request describes an upper bound. Authority comes from a matching external
 //! receipt or an account-selected (optionally signed) profile.
-use crate::{audit, config, permissions::Profile};
+use crate::{audit, config, permissions::Grants};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
@@ -15,7 +15,7 @@ pub struct Request {
     #[serde(serialize_with = "serialize_path")]
     pub file: PathBuf,
     pub command: String,
-    pub permissions: Profile,
+    pub permissions: Grants,
     pub sha256: String,
     pub approval: Option<String>,
     pub missing: BTreeSet<String>,
@@ -25,8 +25,17 @@ fn serialize_path<S: serde::Serializer>(path: &Path, serializer: S) -> Result<S:
     audit::path(path).serialize(serializer)
 }
 
-fn capabilities(profile: &Profile) -> BTreeSet<String> {
+fn capabilities(profile: &Grants) -> BTreeSet<String> {
     let mut values = BTreeSet::new();
+    if profile.private_ipc {
+        values.insert("private_ipc (per-run Unix sockets)".into());
+    }
+    if profile.gradle_test_workers {
+        values.insert("gradle_test_workers (per-run Unix sockets)".into());
+    }
+    if profile.gradle_in_process {
+        values.insert("gradle_in_process (reserve IPv4 UDP ports)".into());
+    }
     if profile.listen_ephemeral {
         values.insert("listen_ephemeral".into());
     }
@@ -42,19 +51,42 @@ fn capabilities(profile: &Profile) -> BTreeSet<String> {
     for path in &profile.connect_unix {
         values.insert(format!("connect_unix {path:?}"));
     }
-    for (name, dest) in &profile.services {
-        values.insert(format!("service {name} {dest}"));
+    for entry in &profile.allow_domains {
+        values.insert(format!("allow_domain {entry}"));
+    }
+    for entry in &profile.read_only_domains {
+        values.insert(format!("read_only_domain {entry}"));
+    }
+    for (name, credential) in &profile.credentials {
+        for host in &credential.hosts {
+            values.insert(format!("credential {name} for {host}"));
+        }
+    }
+    for (name, to) in &profile.services {
+        values.insert(format!("service {name} {to}"));
+    }
+    for name in &profile.use_services {
+        values.insert(format!(
+            "use_service {name} (as the account profile defines it)"
+        ));
     }
     values
 }
 
 impl Request {
-    pub fn new(file: PathBuf, command: String, permissions: Profile) -> Result<Self> {
+    /// `permissions` is all a project file can say: the type holds grants
+    /// and nothing of the account's.
+    pub fn new(file: PathBuf, command: String, permissions: Grants) -> Result<Self> {
         permissions.validate()?;
-        ensure!(
-            permissions.npm_registry.is_none(),
-            "private registry credentials require an account-selected profile"
-        );
+        for (name, credential) in &permissions.credentials {
+            ensure!(
+                credential.hosts.iter().all(|host| {
+                    permissions.allow_domains.contains(host)
+                        || permissions.read_only_domains.contains(host)
+                }),
+                "credential {name} needs hosts, each listed in allow_domains or read_only_domains"
+            );
+        }
         let missing = capabilities(&permissions);
         ensure!(!missing.is_empty(), "empty endpoint request");
         let sha256 = audit::sha256(&serde_json::to_vec(&(
@@ -72,7 +104,7 @@ impl Request {
         })
     }
 
-    pub fn check(&mut self, source: String, ceiling: &Profile) {
+    pub fn check(&mut self, source: String, ceiling: &Grants) {
         self.missing = capabilities(&self.permissions)
             .difference(&capabilities(ceiling))
             .cloned()
@@ -93,12 +125,12 @@ impl Request {
         )
     }
 
-    fn receipt(&self, home: &Path) -> Result<PathBuf> {
+    pub fn receipt(&self, home: &Path) -> Result<PathBuf> {
         let key = audit::sha256(&serde_json::to_vec(&(
             audit::path(&self.file),
             &self.command,
         ))?);
-        config::literal(
+        config::trusted(
             &config::personal_dir(home)
                 .join("approvals")
                 .join(format!("{key}.toml")),
@@ -106,9 +138,9 @@ impl Request {
     }
 
     pub fn check_receipt(&mut self, home: &Path) -> Result<()> {
-        if let Some(profile) = config::read::<Profile>(&self.receipt(home)?)? {
-            profile.validate()?;
-            self.check("account receipt".into(), &profile);
+        if let Some(approved) = config::read::<Grants>(&self.receipt(home)?)? {
+            approved.validate()?;
+            self.check("account receipt".into(), &approved);
         }
         Ok(())
     }
@@ -126,5 +158,100 @@ impl Request {
         tmp.as_file().sync_all()?;
         tmp.persist(&file)?;
         Ok(file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_ipc_is_explicit_and_independent_of_host_endpoints() {
+        let local = Grants {
+            connect_local: [5432].into(),
+            ..Grants::default()
+        };
+        let ipc = Grants {
+            private_ipc: true,
+            ..Grants::default()
+        };
+        let mut req =
+            Request::new("project/.wicket.toml".into(), "test".into(), ipc.clone()).unwrap();
+        req.check("local service".into(), &local);
+        assert!(req.approval.is_none());
+        req.check("local workers".into(), &ipc);
+        assert!(req.missing.is_empty());
+        assert!(
+            Grants {
+                gradle_in_process: true,
+                ..ipc
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn private_workers_require_a_separate_approval_and_exclude_tcp() {
+        let assembly = Grants {
+            gradle_in_process: true,
+            ..Default::default()
+        };
+        let workers = Grants {
+            gradle_test_workers: true,
+            ..assembly.clone()
+        };
+        let mut req = Request::new(
+            "project/.wicket.toml".into(),
+            "./gradlew test".into(),
+            workers.clone(),
+        )
+        .unwrap();
+        req.check("assembly".into(), &assembly);
+        assert!(req.approval.is_none());
+        assert_eq!(req.missing.len(), 1);
+        req.check("tests".into(), &workers);
+        assert!(req.missing.is_empty());
+        assert!(
+            Grants {
+                gradle_test_workers: true,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Grants {
+                connect_local: [5432].into(),
+                ..workers
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            serde_json::to_value(&assembly)
+                .unwrap()
+                .get("gradle_test_workers")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn gradle_port_reservation_requires_its_own_approval() {
+        let grant = Grants {
+            gradle_in_process: true,
+            ..Default::default()
+        };
+        let mut req = Request::new(
+            "project/.wicket.toml".into(),
+            "gradle assemble".into(),
+            grant.clone(),
+        )
+        .unwrap();
+        req.check("ordinary profile".into(), &Grants::default());
+        assert!(req.approval.is_none());
+        req.check("gradle profile".into(), &grant);
+        assert!(req.missing.is_empty());
+        assert_eq!(req.approval.as_deref(), Some("gradle profile"));
     }
 }

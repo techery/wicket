@@ -25,12 +25,41 @@
     (literal "/dev/urandom") (literal "/dev/random")
     (literal "/dev/null") (literal "/dev/zero"))
 (allow file-write-data (literal "/dev/null") (literal "/dev/zero"))
+; Shell redirections such as "> /dev/stderr" duplicate a descriptor the
+; process already holds. They cannot open a new file.
+(allow file-read* file-write-data
+    (literal "/dev/stdin") (literal "/dev/stdout") (literal "/dev/stderr")
+    (regex #"^/dev/fd/[0-9]+$"))
+; getpwuid and os.userInfo() resolve the account through this service.
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo")
+    ; Group lookups, libnotify, os_log and the per-user temp directory lookup
+    ; used by Foundation. None of them reaches files or the network.
+    (global-name "com.apple.system.opendirectoryd.membership")
+    (global-name "com.apple.system.notification_center")
+    (global-name "com.apple.system.logger")
+    (global-name "com.apple.logd")
+    (global-name "com.apple.bsd.dirhelper")
+    ; Directory watching (fs.watch, chokidar, watchman, Rust notify). The
+    ; daemon reports only paths this process may already stat. Names of
+    ; short-lived files in the project's ancestor directories can show through.
+    (global-name "com.apple.FSEvents"))
+; libnotify reads its shared status page.
+(allow ipc-posix-shm-read-data (ipc-posix-name "apple.shm.notification_center"))
+; Named semaphores back Python multiprocessing locks and queues.
+(allow ipc-posix-sem)
+; Apple's curl (LibreSSL) exits at startup without its configuration, and
+; reads this public CA bundle instead of asking trustd.
+(allow file-read* (literal "/private/etc/ssl/openssl.cnf") (literal "/private/etc/ssl/cert.pem"))
 (allow sysctl-read
     (sysctl-name-prefix "hw.") (sysctl-name-prefix "machdep.cpu.")
     (sysctl-name "kern.hostname") (sysctl-name "kern.argmax") (sysctl-name "kern.ostype")
     (sysctl-name "kern.osrelease") (sysctl-name "kern.osversion")
     (sysctl-name "kern.osproductversion") (sysctl-name "kern.version")
-    (sysctl-name "kern.maxfilesperproc") (sysctl-name "kern.usrstack64"))
+    (sysctl-name "kern.maxfilesperproc") (sysctl-name "kern.usrstack64")
+    (sysctl-name "kern.maxproc") (sysctl-name "kern.maxfiles") (sysctl-name "kern.ngroups")
+    (sysctl-name "kern.secure_kernel") (sysctl-name "kern.osvariant_status")
+    (sysctl-name "security.mac.lockdown_mode_state") (sysctl-name "sysctl.proc_cputype")
+    (sysctl-name "vm.loadavg"))
 (allow file-read* file-map-executable process-exec (subpath (param "PROJECT")) (subpath (param "SCRATCH")))
 (allow file-write* (subpath (param "SCRATCH")))
 (allow file-read-metadata

@@ -1,7 +1,7 @@
 //! Warm only explicitly pinned public tarballs. npm's pacote consumes content
 //! by integrity from a fresh, private cacache during the offline install.
 use super::{Pin, mirror, origins, storage};
-use crate::{config, registry::public_tls};
+use crate::config;
 use anyhow::{Context, Result, ensure};
 use base64::engine::general_purpose::STANDARD;
 use std::{
@@ -17,6 +17,9 @@ pub struct Plan {
     corporate: Option<crate::permissions::Registry>,
     pins: Vec<Pin>,
     cache: PathBuf,
+    // How this machine reaches the registry, and where the registry's
+    // credential comes from.
+    base: crate::brokers::Base,
 }
 impl Plan {
     pub fn new(home: &Path, plan: &config::Effective) -> Result<Self> {
@@ -49,7 +52,7 @@ impl Plan {
         let corporate = plan
             .policy
             .as_ref()
-            .and_then(|p| p.profile.npm_registry.clone());
+            .and_then(|p| p.profile.identities.npm_registry.clone());
         if let Some(ca) = corporate.as_ref().and_then(|r| r.ca_file.as_deref()) {
             ensure!(
                 !crate::policy::contains(&plan.root, ca)? && ca.is_file(),
@@ -65,11 +68,19 @@ impl Plan {
                 origins::Manager::Npm,
             )?;
         }
+        // The registry's own authority is trusted for what this plan
+        // fetches, next to the account's.
+        let mut machine = plan.machine.clone();
+        machine
+            .ca_files
+            .extend(corporate.as_ref().and_then(|r| r.ca_file.clone()));
+        let base = crate::brokers::Base::with(&machine, &plan.secrets)?;
         // Share only verified compressed archives with the pnpm mirror.
         Ok(Self {
             corporate,
             pins,
             cache: config::literal(&super::root(home).join("pnpm-v2/archives"))?,
+            base,
         })
     }
 
@@ -86,13 +97,28 @@ impl Plan {
                 online,
                 "private registry archives require an online preparation phase"
             );
-            for p in &self.pins {
-                let dest = content_file(scratch, p)?;
-                if !dest.exists() {
-                    super::corporate::fetch(registry, p, &dest)?;
+            // The registry's credential is the account's like any other: a
+            // variable, or what a program prints.
+            let token = registry
+                .token_env
+                .as_deref()
+                .map(|name| self.base.keyring.text(name)?.get())
+                .transpose()
+                .context("the registry credential")?;
+            let token = token.as_deref().map(String::as_str);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            return rt.block_on(async {
+                for p in &self.pins {
+                    let dest = content_file(scratch, p)?;
+                    if !dest.exists() {
+                        super::corporate::fetch(&self.base.network, registry, token, p, &dest)
+                            .await?;
+                    }
                 }
-            }
-            return Ok(());
+                Ok(())
+            });
         }
         let base = self
             .cache
@@ -107,12 +133,12 @@ impl Plan {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let tls = public_tls();
+        let network = &self.base.network;
         rt.block_on(async {
             for p in &self.pins {
                 tokio::time::timeout(
                     Duration::from_secs(90),
-                    mirror::cached_get(&p.archive, Some(&p.hash), &self.cache, &tls, online),
+                    mirror::cached_get(&p.archive, Some(&p.hash), &self.cache, network, online),
                 )
                 .await?
                 .with_context(|| format!("prepare {}@{}", p.name, p.version))?;
@@ -174,6 +200,23 @@ mod tests {
         }
     }
     #[test]
+    fn bundled_dependencies_need_no_archive_of_their_own() {
+        let url = "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz";
+        let lock = json!({"lockfileVersion":3,"packages":{"":{},
+            "node_modules/pkg":{"resolved":url,"version":"1.0.0","integrity":format!("sha512-{}",STANDARD.encode([1u8;64]))},
+            "node_modules/pkg/node_modules/inner":{"version":"2.0.0","inBundle":true},
+            "node_modules/loose":{"version":"3.0.0"}}});
+        let mut lock = lock;
+        assert!(pins(&serde_json::to_vec(&lock).unwrap()).is_err());
+        lock["packages"]
+            .as_object_mut()
+            .unwrap()
+            .remove("node_modules/loose");
+        let found = pins(&serde_json::to_vec(&lock).unwrap()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "pkg");
+    }
+    #[test]
     fn offline_projects_use_independent_verified_bytes_and_ignore_interrupted_stages() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("cache");
@@ -193,6 +236,10 @@ mod tests {
             }],
             corporate: None,
             cache: archives.clone(),
+            base: crate::brokers::Base {
+                network: std::sync::Arc::new(wicket_net::Network::public()),
+                keyring: std::sync::Arc::new(wicket_keyring::Keyring::new(Default::default())),
+            },
         };
         let warm = tempfile::NamedTempFile::new_in(archives).unwrap();
         fs::write(warm.path(), b"partial").unwrap();

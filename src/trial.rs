@@ -133,8 +133,7 @@ impl Trial {
 
 fn hidden(name: &OsStr) -> bool {
     let n = name.as_bytes();
-    n.eq_ignore_ascii_case(b".env")
-        || n.get(..5).is_some_and(|s| s.eq_ignore_ascii_case(b".env."))
+    policy::protected_name(n)
         || n.eq_ignore_ascii_case(b".git")
         || n.eq_ignore_ascii_case(b".wicket.toml")
 }

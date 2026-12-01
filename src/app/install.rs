@@ -66,7 +66,7 @@ impl Install {
         let corporate_registry = plan
             .policy
             .as_ref()
-            .is_some_and(|p| p.profile.npm_registry.is_some());
+            .is_some_and(|p| p.profile.identities.npm_registry.is_some());
         let strict_npm = cli.strict_npm || plan.strict_npm;
         if plan.policy.is_some() {
             ensure!(

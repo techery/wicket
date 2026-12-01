@@ -55,7 +55,31 @@ Configure the server to bind `127.0.0.1:5173`. Project-level `network = "off"` f
 | External API or migration | A named entry in `[services]` maps to one TCP host and port. Configure the client to use the Unix socket path in `WICKET_SERVICE_<UPPERCASE_NAME>` and to verify the remote TLS identity when applicable. Ordinary URL requests do not automatically use this relay. Use a disposable database for migration tests, including runs with `--trial`. |
 | Browser tests | Identify where the browser, test runner and web server run. Check the installed browser version and writable report directories. Start with an external browser and one loopback listener on the restricted server. If the runner launches the server itself, verify that every wrapper passes the listening descriptor. |
 
+For native macOS compilation, start with `--offline --apple-clt` and add a
+specific runtime prefix if needed. Cargo on the tested Mac also reads
+`/private/etc/ssl/openssl.cnf` during startup. The CLT flag selects one SDK
+and the compiler tools. Full Xcode and its services require separate evaluation.
+
+For same-run helpers or services with a configurable Unix socket, request
+`private_ipc = true`. Configure both programs to use `$WICKET_IPC_DIR/name.sock`.
+Launch a browser-facing service with a listener profile and use
+`$WICKET_LISTEN_FD` with its socket-activation option. Add
+`connect_ephemeral` only if a client in the same run needs that port.
+A private IPC grant authorizes all children of the invocation to use that
+directory. Tools that hardcode TCP require a different integration.
+
 ## Review and verify
+
+For an offline Java or Android assembly with Gradle, use the account's dedicated
+`gradle_in_process = true` profile and grant read access to the selected JDK,
+distribution and required SDK components. This mode permits IPv4 UDP port
+reservation. Requests for the capability need explicit approval. Keep the
+dependency cache scoped to the build. For forked JUnit tests, request
+`gradle_test_workers = true` alongside `gradle_in_process`. Invoke the project's
+`./gradlew test` with a locally available wrapper distribution and dependencies.
+This grants Unix sockets under one private directory per invocation. Tests that
+start a web server or connect to a database on localhost still need a different
+profile. The tested toolchain is Gradle 9.9.3 with JDK 27.
 
 A checkout can propose access in a `[requests."npm test"]` table. Put filesystem restrictions under `[commands."npm test"]`. Inspect the effective request and its digest from the same directory and with the same arguments the developer or CI uses:
 
@@ -69,3 +93,97 @@ wicket explain --json --strict-npm --npm-registry-only -- npm ci
 Review `resolved.project_request`, `resolved.fetch`, `resolved.runtime_network`, `active_runtime_endpoints`, filesystem rules and `trace`. An account owner can approve a reviewed checkout request with `wicket approve REQUEST_SHA256 -- npm test`. Where signed policies are required, select the matching signed profile. In CI, `--expect-policy-sha256` can pin the approved launch policy on the same runner. The digest includes local paths and the Wicket binary.
 
 Exercise each permitted operation and a denied neighboring operation using disposable data. For Vite, run `wicket doctor vite --port 5173` from the served root while the server is running. For a database, verify the intended connection separately from a connection to a neighboring port. Report the effective file and network permissions, which rule supplied them, and what you actually ran. Identify scenarios that still need an owner, a browser, a database or a signed profile.
+
+## Environment, Git and toolchains for wrapped commands
+
+The command sees a fresh environment. Terminal and CI hints (`TERM`, `COLORTERM`, `NO_COLOR`, `FORCE_COLOR`, `CI`) are forwarded when set. Pass anything else with `--env NAME` or `--env NAME=VALUE`. For commands started through the PATH wrappers, the account owner sets the standing equivalents in `~/.config/wicket/config.toml`. A project file cannot set them:
+
+```toml
+[sandbox]
+pass_env = ["NODE_ENV"]
+apple_clt = true
+toolchains = ["/opt/homebrew"]
+```
+
+`apple_clt` is what makes `/usr/bin/git` work inside the sandbox. Project `.git` is read-only; a repository created under `$TMPDIR` is writable. `.env`, `.env.*` and `.envrc` are hidden, while `.env.example`, `.env.sample` and `.env.template` stay readable. Project command rules also match a tool started by path (`./node_modules/.bin/vite` matches `vite`), and `pnpm --filter web run build` matches `pnpm run build`.
+
+## Protected files, Git commits, denials and named hosts
+
+A sandboxed command cannot write files that editors, agents or shells run later: `.vscode/`, `.idea/`, `.mcp.json`, `.claude/settings*.json`, `.claude/{commands,agents,skills,hooks}/`, `.gitmodules`, `.gitconfig`, `.ripgreprc` and shell startup files, at any depth. Do not plan a task around writing them from inside Wicket.
+
+`--git-write` (or `git_write = true` under `[sandbox]`) allows `git add`, `commit`, `stash`, `branch`, `merge` and `rebase`. `git config`, hook installation, `git worktree add` and `git submodule add` stay blocked.
+
+When a command fails with "Operation not permitted", rerun it with `--report-denials` to see the blocked operation and path, then request the narrowest grant that covers it.
+
+For internet access to specific hosts, the account owner adds them to a named profile, or the project declares a request for approval:
+
+```toml
+[requests."npm run sync"]
+allow_domains = ["api.example.com"]
+```
+
+The command reaches those hosts through `HTTPS_PROXY`. Everything else, including DNS, stays closed.
+
+## Credentials, read-only hosts and pseudo-terminals
+
+A profile can hand the command a stand-in for a credential and limit a host to reads:
+
+```toml
+allow_domains = ["api.example.com"]
+read_only_domains = ["registry.example.org"]
+
+[credentials.API_TOKEN]
+hosts = ["api.example.com"]
+```
+
+Inside the sandbox `API_TOKEN` holds `fake_value_…`. Use it exactly as you would the real token: in an `Authorization` header or a request body sent to `api.example.com`, the proxy replaces it with the real value. Do not transform it (base64, hashing, compression), because the proxy matches the literal text. Anywhere else it is a useless string. The account owner must have `API_TOKEN` set when starting Wicket.
+
+`--allow-pty` (or `allow_pty = true` under `[sandbox]`) is needed by commands that allocate a terminal, such as `expect`, `script` or tmux.
+
+## Internal hosts, request rules and credential sources
+
+The account owner describes the company network in a profile or in the account's settings; a project file cannot. If a host you need is internal, ask for it by name and say how it is reached:
+
+- `internal_domains = ["*.corp.example"]` when the name resolves to a private address.
+- `[resolve] "db.corp.example" = "127.0.0.1:15432"` when it is behind a forwarded port.
+- `[tunnels] "db.corp.example" = [...]` when a program such as `kubectl port-forward` opens the way. The launcher starts and stops it.
+- `upstream_proxy` and `ca_files` when traffic leaves through the organisation's proxy or the host uses a private certificate authority.
+
+A project request can hold `allow_domains`, `read_only_domains`, local ports, plain relays (`[services] api = "host:port"`), a credential's hosts, and `use_services = ["db"]` for a service the account's profile defines. Any other key makes `.wicket.toml` fail to parse. Do not write a service with `kind`, `ca_files`, `secrets`, `rules` or `tunnels` into a project file: ask the account owner to put it in a profile.
+
+To limit what a host accepts, a profile lists requests instead of opening the whole host:
+
+```toml
+[rules."git.corp.example"]
+allow = ["GET /**", "POST /**/git-upload-pack"]
+```
+
+With these rules `git clone` and `git fetch` work and `git push` is refused. Put a Git token in the URL or a credential helper as usual: the stand-in is replaced inside the Basic header. A WebSocket needs its own rule, `"WEBSOCKET /path/**"`.
+
+gRPC works on a host with rules or a credential. Put the credential's variable into the metadata of the call, not into a message: the stand-in is replaced in headers only. A rule names a method as `"POST /package.Service/Method"`. A call the profile does not allow fails with `PERMISSION_DENIED` and a message that starts with `wicket:`; the same status without that prefix is the service's own answer. Use the proxy and certificate variables as they are set: gRPC libraries read `https_proxy` and `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH`.
+
+A credential can come from a secrets manager instead of the environment: the profile gives its name a `[secrets.NAME] command = [...]`. You do not run that command and never see its output; you use the variable `NAME`, which holds a stand-in. With `ttl_seconds` the value is renewed while you run, and your stand-in stays the same.
+
+When a profile names a token issuer (`[tokens."login.example.com"]`), a token you obtain from it arrives as a stand-in too. Use it as you would the token: it is replaced on the way to the issuer and to the hosts the profile lists. You cannot decode it as a JWT.
+
+The proxy in `HTTPS_PROXY` asks for a login, which is part of that address. A client that reads the variable needs nothing else. If you configure a proxy by hand, keep the user name and password from the URL. For SSH, use `GIT_SSH_COMMAND` as it is set: it reaches a host through a socket that exists only if the profile lists the host with its port, such as `"github.com:22"`.
+
+`--network` reaches the network beyond this machine and no loopback port. For a local service add `--connect-local PORT`, or use a profile with `connect_local`.
+
+## Databases, caches and AWS
+
+When a profile gives you a typed service, connect the way the variables say and send no password:
+
+- PostgreSQL: `PGHOST`, `PGPORT`, `PGUSER` and `PGDATABASE` are set, so `psql` and most drivers need no arguments. `DATABASE_URL` and `WICKET_SERVICE_<NAME>_URL` hold the same as a URL. Connect as the user named there. Do not ask for TLS: the socket is local, and the launcher's own connection to the server is encrypted.
+- Redis: `REDIS_URL` is a `unix://` socket path. `AUTH` succeeds whatever you send and leaves you the same user. `RESET`, `MIGRATE` and cluster commands are refused.
+- A service can be on a loopback port instead of a socket, for clients such as JDBC drivers. Then `PGHOST` is `127.0.0.1` and `PGPASSWORD` is set, `REDIS_URL` starts with `redis://`, and `WICKET_SERVICE_<NAME>_JDBC_URL` holds a JDBC URL. Use them as they are. The password in them is for that port and that run only; it is not the server's password.
+- A service's password variable is not in your environment, even if the account forwards it. That is intended: you do not need it.
+- An error that starts with `wicket service <name>:` comes from the launcher, for example a database outside the profile's list. Any other error is the server's own: if it says permission denied, the role lacks that right and the account owner decides whether to grant it.
+
+With `[aws]` in the profile, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` hold stand-ins. Use an AWS SDK or `curl --aws-sigv4` as usual: requests to the profile's hosts are signed again with the real keys on the way out. Three things do not work: presigned URLs, uploads with per-chunk signatures, and SigV4A. An SDK that opens its own connections must be told to use the proxy from the environment. In Node:
+
+```js
+const { NodeHttpHandler } = require("@smithy/node-http-handler");
+const agent = new (require("node:https").Agent)({ proxyEnv: process.env });
+const client = new S3Client({ requestHandler: new NodeHttpHandler({ httpsAgent: agent }) });
+```

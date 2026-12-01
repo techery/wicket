@@ -1,0 +1,29 @@
+[package]
+name = "wicket-service-postgres"
+description = "PostgreSQL service for Wicket: upstream authentication outside the sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+ring.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+toml.workspace = true
+wicket-service.workspace = true
+
+[dev-dependencies]
+# A throwaway certificate for the in-process TLS tests.
+rcgen.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+wicket-net.workspace = true

@@ -1,35 +1,86 @@
-[package]
-name = "wicket"
+[workspace]
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.7.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Run development tools inside a macOS Seatbelt sandbox"
 license = "MIT"
 repository = "https://github.com/techery/wicket"
 publish = false
-exclude = ["/wicket"]
 
-[lints.rust]
+[workspace.lints.rust]
 unsafe_code = "forbid"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[workspace.dependencies]
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-nix = { version = "0.31", features = ["process", "signal", "user"] }
-tempfile = "3"
-signal-hook = "0.3"
-http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+base64 = "0.22"
 tokio = { version = "1", features = ["rt-multi-thread", "io-util", "net", "time", "sync", "macros"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
-serde = { version = "1", features = ["derive"] }
-toml = "0.8"
-toml_edit = "0.22"
-serde_json = "1"
-yaml_serde = "0.10.7"
-base64 = "0.22"
 ring = "0.17"
+tempfile = "3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+wicket-egress = { path = "crates/wicket-egress" }
+wicket-keyring = { path = "crates/wicket-keyring" }
+wicket-net = { path = "crates/wicket-net" }
+wicket-service = { path = "crates/wicket-service" }
+
+[package]
+name = "wicket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Run development tools inside a macOS Seatbelt sandbox"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+exclude = ["/wicket"]
+
+[lints]
+workspace = true
+
+# Each optional service is its own crate. A build carries only the ones it
+# names: `cargo build --no-default-features --features postgres`.
+[features]
+default = ["websocket", "postgres", "redis", "mongo"]
+# WebSocket and other HTTP upgrades on hosts whose TLS the egress proxy opens.
+websocket = ["wicket-egress/websocket"]
+postgres = ["dep:wicket-service-postgres"]
+redis = ["dep:wicket-service-redis"]
+mongo = ["dep:wicket-service-mongo"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+nix = { version = "0.31", features = ["process", "signal", "term", "user"] }
+tempfile.workspace = true
+wicket-egress.workspace = true
+wicket-keyring.workspace = true
+wicket-net.workspace = true
+wicket-service.workspace = true
+wicket-service-postgres = { path = "crates/wicket-service-postgres", optional = true }
+wicket-service-redis = { path = "crates/wicket-service-redis", optional = true }
+wicket-service-mongo = { path = "crates/wicket-service-mongo", optional = true }
+signal-hook = { version = "0.3", features = ["extended-siginfo"] }
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+serde.workspace = true
+toml.workspace = true
+toml_edit = "0.22"
+serde_json.workspace = true
+yaml_serde = "0.10.7"
+base64.workspace = true
+ring.workspace = true
 rustix = { version = "1", features = ["fs"] }
 semver = "1"

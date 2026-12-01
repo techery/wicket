@@ -1,3 +1,4 @@
+mod gradle;
 mod install;
 use install::Install;
 
@@ -30,12 +31,33 @@ struct Cli {
     /// Read a runtime installation and add its bin/ to PATH (repeatable)
     #[arg(long, value_name = "PREFIX")]
     toolchain: Vec<PathBuf>,
+    /// Use the installed Apple Command Line Tools and their default macOS SDK
+    #[arg(long)]
+    apple_clt: bool,
     /// Grant read-only access to a file or directory (repeatable)
     #[arg(long, value_name = "PATH")]
     read: Vec<PathBuf>,
-    /// Allow outbound TCP/UDP and DNS for the command and its children
+    /// Let Git commit in the project repository; hooks and config stay read-only
+    #[arg(long)]
+    git_write: bool,
+    /// Let the command allocate pseudo-terminals of its own (expect, script, tmux)
+    #[arg(long)]
+    allow_pty: bool,
+    /// After the run, list the operations the sandbox denied
+    #[arg(long)]
+    report_denials: bool,
+    /// Pass a variable from this environment, or set NAME=VALUE, for the command (repeatable)
+    #[arg(long, value_name = "NAME[=VALUE]")]
+    env: Vec<OsString>,
+    /// List an Android SDK and its platforms/build-tools folders for Gradle; grant version contents with --read
+    #[arg(long, value_name = "DIR")]
+    android_sdk: Option<PathBuf>,
+    /// Allow outbound TCP/UDP and DNS beyond this machine for the command and its children
     #[arg(long)]
     network: bool,
+    /// With --network, also let the command connect to this loopback TCP port (repeatable)
+    #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+    connect_local: Vec<u16>,
     /// Allow npm HTTPS requests to registry.npmjs.org only
     #[arg(long, conflicts_with = "network")]
     npm_registry_only: bool,
@@ -280,6 +302,66 @@ fn binding(key: &str, value: &OsStr) -> OsString {
     entry
 }
 
+// Terminal and CI hints carry no credentials and tools expect them.
+const DEFAULT_ENV: [&str; 5] = ["TERM", "COLORTERM", "NO_COLOR", "FORCE_COLOR", "CI"];
+
+// Names from --env and the account's [sandbox] pass_env, plus the defaults.
+// A value is fixed only by an explicit --env NAME=VALUE.
+fn forwarded_env(
+    cli: &Cli,
+    plan: &config::Effective,
+) -> Result<std::collections::BTreeMap<String, Option<OsString>>> {
+    let mut vars = std::collections::BTreeMap::new();
+    for name in DEFAULT_ENV
+        .into_iter()
+        .chain(plan.pass_env.iter().map(String::as_str))
+    {
+        vars.insert(name.to_owned(), None);
+    }
+    for entry in &cli.env {
+        let bytes = entry.as_encoded_bytes();
+        let (name, value) = match bytes.iter().position(|b| *b == b'=') {
+            Some(at) => (&bytes[..at], Some(&bytes[at + 1..])),
+            None => (bytes, None),
+        };
+        let name = std::str::from_utf8(name)
+            .ok()
+            .context("invalid --env name")?;
+        config::env_name(name)?;
+        use std::os::unix::ffi::OsStrExt;
+        vars.insert(
+            name.to_owned(),
+            value.map(|v| OsStr::from_bytes(v).to_owned()),
+        );
+    }
+    Ok(vars)
+}
+
+// A Homebrew prefix also holds service configuration and data (etc, var).
+// Expose the installed software and the CA bundles its tools read, no more.
+fn toolchain_reads(prefix: &Path) -> Vec<PathBuf> {
+    if !prefix.join("Cellar").is_dir() {
+        return vec![prefix.to_owned()];
+    }
+    [
+        "bin",
+        "sbin",
+        "Cellar",
+        "opt",
+        "lib",
+        "libexec",
+        "share",
+        "include",
+        "Frameworks",
+        "etc/openssl@3",
+        "etc/ca-certificates",
+    ]
+    .into_iter()
+    .map(|name| prefix.join(name))
+    .filter(|dir| dir.is_dir() && policy::canonical(dir).is_ok_and(|real| real == *dir))
+    .collect()
+}
+
 fn launch(cli: Cli, home: &Path, explain: bool) -> Result<u8> {
     use crate::package_cache::diagnostic::Diagnostic;
     let json = explain && cli.json;
@@ -391,7 +473,7 @@ fn execute(
     let corp = plan
         .policy
         .as_ref()
-        .and_then(|p| p.profile.npm_registry.as_ref());
+        .and_then(|p| p.profile.identities.npm_registry.as_ref());
     let install = Install::select(cli, &plan)?;
     let strict_npm = install == Install::Npm;
     let cache_yarn = install == Install::Yarn;
@@ -403,7 +485,17 @@ fn execute(
     let project = &plan.root;
     let mut bins = Vec::new();
     let mut reads = plan.reads.clone();
-    for input in &cli.toolchain {
+    let forwarded = forwarded_env(cli, &plan)?;
+    plan.limits.git_write |= cli.git_write;
+    plan.limits.allow_pty |= cli.allow_pty;
+    let report_denials = (cli.report_denials || plan.report_denials) && !explain;
+    let account_toolchains = plan.toolchains.clone();
+    for (source, input) in cli
+        .toolchain
+        .iter()
+        .map(|p| ("CLI", p))
+        .chain(account_toolchains.iter().map(|p| ("account", p)))
+    {
         let prefix = policy::canonical(input)?;
         let bin = prefix.join("bin");
         ensure!(
@@ -411,16 +503,67 @@ fn execute(
             "missing toolchain bin directory at {}",
             bin.display()
         );
-        plan.trace.push(format!("CLI toolchain: {prefix:?}"));
+        let granted = toolchain_reads(&prefix);
+        plan.trace
+            .push(format!("{source} toolchain: {prefix:?}, read {granted:?}"));
         bins.push(bin);
-        reads.push(prefix);
+        reads.extend(granted);
     }
+    let developer = Path::new("/Library/Developer/CommandLineTools");
+    let apple_clt = cli.apple_clt || plan.apple_clt;
+    let apple_sdk = if apple_clt {
+        let sdk_root = developer.join("SDKs");
+        let sdk = policy::canonical(&sdk_root.join("MacOSX.sdk"))?;
+        let tools = developer.join("usr");
+        ensure!(
+            sdk.is_dir()
+                && sdk.starts_with(&sdk_root)
+                && tools.join("bin").is_dir()
+                && policy::canonical(&tools)? == tools,
+            "expected Apple Command Line Tools and a macOS SDK under {developer:?}"
+        );
+        bins.push(tools.join("bin"));
+        reads.extend([tools, sdk.clone()]);
+        plan.trace.push(format!(
+            "CLI Apple Command Line Tools: {developer:?}, SDK {sdk:?}"
+        ));
+        Some(sdk)
+    } else {
+        None
+    };
     for path in &cli.read {
         let read = policy::canonical(path)?;
         plan.trace.push(format!("CLI read: {read:?}"));
         reads.push(read);
     }
     let program = Path::new(&cli.command[0]);
+    let gradle_in_process = plan.network == Access::Profile
+        && plan
+            .policy
+            .as_ref()
+            .is_some_and(|p| p.profile.grants.gradle_in_process);
+    ensure!(
+        !gradle_in_process || gradle::launcher(program),
+        "gradle_in_process requires gradle or gradlew as the command"
+    );
+    let android_sdk = cli
+        .android_sdk
+        .as_deref()
+        .map(policy::canonical)
+        .transpose()?;
+    if let Some(sdk) = &android_sdk {
+        ensure!(
+            gradle_in_process,
+            "--android-sdk requires the gradle_in_process profile"
+        );
+        plan.limits.list_dirs = gradle::sdk_directories(sdk)?;
+        policy::validate(
+            project,
+            home,
+            &policy::canonical(&env::current_exe()?)?,
+            &plan.limits.list_dirs,
+        )?;
+    }
     let is_yarn = program == Path::new("yarn");
     let cached_pnpm = if install == Install::Pnpm {
         let pm = crate::package_cache::binary(home)?;
@@ -497,6 +640,11 @@ fn execute(
             "program": crate::audit::path(program),
             "trial": cli.trial,
             "read": crate::audit::paths(&reads),
+            "apple_clt": apple_clt,
+            "git_write": plan.limits.git_write,
+            "allow_pty": plan.limits.allow_pty,
+            "env": forwarded.keys().collect::<Vec<_>>(),
+            "list_directories": crate::audit::paths(&plan.limits.list_dirs),
             "write": crate::audit::paths(&plan.limits.writes),
             "deny_read": crate::audit::paths(&plan.limits.deny_read),
             "deny_write": crate::audit::paths(&plan.limits.deny_write),
@@ -511,6 +659,9 @@ fn execute(
             "profile_sha256": profile.map(|p| &p.digest),
             "verified_principal": profile.and_then(|p| p.signer.as_ref()),
             "permissions": profile.map(|p| &p.profile),
+            "network": &plan.machine,
+            "credential_programs": &plan.secrets,
+            "connect_local": &cli.connect_local,
             "binary_sha256": binary_hash,
         });
         let digest = crate::audit::sha256(&serde_json::to_vec(&resolved)?);
@@ -563,6 +714,14 @@ fn execute(
         }
     }
     if explain {
+        if gradle_in_process {
+            println!(
+                "Gradle single-process build: reserve IPv4 UDP ports; UDP traffic and TCP are denied"
+            );
+            if !plan.limits.list_dirs.is_empty() {
+                println!("list SDK directories: {:?}", plan.limits.list_dirs);
+            }
+        }
         if let Some(p) = &plan.policy {
             println!(
                 "policy {} SHA-256 {} signer {:?}",
@@ -579,6 +738,10 @@ fn execute(
             println!("external service and database changes survive the trial");
         }
         println!("cwd: {:?}\nproject: {:?}", plan.cwd, project);
+        println!(
+            "environment passed when set: {:?}",
+            forwarded.keys().collect::<Vec<_>>()
+        );
         if let Some(pm) = &yarn {
             println!("Yarn {}: {}", pm.version, pm.script.display());
         }
@@ -723,8 +886,15 @@ fn execute(
         np.prepare(scratch.path(), fetch_online)?;
     }
     env::set_current_dir(&plan.cwd).context("enter project directory")?;
+    ensure!(
+        cli.connect_local.is_empty() || plan.network == Access::Full,
+        "--connect-local goes with general network access; a profile lists its own ports in connect_local"
+    );
     let broker = if !project_offline && plan.network == Access::NpmRegistryOnly {
-        Some(Broker::start(private_directory("wicket-registry-")?)?)
+        Some(Broker::start(
+            private_directory("wicket-registry-")?,
+            crate::brokers::Base::of(&plan)?.network,
+        )?)
     } else {
         None
     };
@@ -732,16 +902,34 @@ fn execute(
         .policy
         .as_ref()
         .filter(|_| !project_offline && plan.network == Access::Profile);
-    let relays = runtime_profile
-        .filter(|p| !p.profile.services.is_empty())
-        .map(|p| crate::permissions::Relays::start(&p.profile.services))
+    // The proxy and the services of the run, with one keyring and one view
+    // of the network between them.
+    let brokers = runtime_profile
+        .map(|p| {
+            let base = crate::brokers::Base::of(&plan)?;
+            crate::brokers::Brokers::start(&p.profile, base, scratch.path())
+        })
         .transpose()?;
-    let empty = std::collections::BTreeMap::new();
-    let sockets = relays.as_ref().map_or(&empty, |r| &r.sockets);
+    let service_sockets = brokers
+        .as_ref()
+        .map(|b| b.service_sockets())
+        .unwrap_or_default();
+    let service_ports = brokers
+        .as_ref()
+        .map(|b| b.service_ports())
+        .unwrap_or_default();
+    // Every Unix socket of the launcher's that the command may connect to.
+    let sockets = brokers.as_ref().map(|b| b.sockets()).unwrap_or_default();
     let mut listeners = Vec::new();
     let mut ephemeral_port = None;
-    let mut endpoints = runtime_profile.map(|p| p.profile.clone());
+    let mut endpoints = runtime_profile.map(|p| p.profile.grants.clone());
     if let Some(p) = endpoints.as_mut() {
+        // The only route to the allowed hosts is the proxy's loopback port.
+        if let Some(proxy) = brokers.as_ref().and_then(|b| b.egress.as_ref()) {
+            p.connect_local.insert(proxy.port);
+        }
+        // A service that listens on a port, for a client without sockets.
+        p.connect_local.extend(service_ports.values());
         for port in &p.listen_local {
             listeners.push(
                 std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, *port))
@@ -764,12 +952,46 @@ fn execute(
             reads.push(broker.adapter.clone());
             Network::Registry(&broker.socket)
         }
-        (None, Some(policy)) => Network::Endpoints(policy, sockets),
-        (None, None) if !project_offline && plan.network == Access::Full => Network::Unrestricted,
+        (None, Some(policy)) => Network::Endpoints(policy, &sockets),
+        (None, None) if !project_offline && plan.network == Access::Full => {
+            Network::Unrestricted(&cli.connect_local)
+        }
         _ => Network::Offline,
     };
-    let mut args = policy::arguments(project, scratch.path(), &reads, &plan.limits, network);
+    let ipc_dir = runtime_profile
+        .and_then(|p| p.profile.grants.ipc_subdirectory())
+        .map(|dir| scratch.path().join(dir));
+    if let Some(dir) = &ipc_dir {
+        fs::create_dir(dir)?;
+    }
+    let worker_agent = runtime_profile
+        .filter(|p| p.profile.grants.gradle_test_workers)
+        .map(|_| gradle::agent_argument(scratch.path()));
+    let monitor = if report_denials {
+        match crate::denials::Monitor::start() {
+            Ok(monitor) => Some(monitor),
+            Err(error) => {
+                eprintln!("wicket: denial report unavailable: {error:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut limits = std::mem::take(&mut plan.limits);
+    limits.denial_tag = monitor.as_ref().map(|m| m.tag.clone());
+    let mut args = policy::arguments(project, scratch.path(), &reads, &limits, network);
+    plan.limits = limits;
+    if worker_agent.is_some() {
+        args.extend(gradle::worker_launcher(scratch.path())?);
+    }
     args.push(command.as_os_str().into());
+    if gradle_in_process {
+        args.extend(gradle::arguments(worker_agent.as_deref()));
+        let init = scratch.path().join("wicket-javac.gradle");
+        fs::write(&init, include_str!("app/gradle-init.gradle"))?;
+        args.extend(["--init-script".into(), init.into_os_string()]);
+    }
     if cache_yarn && cli.command.len() == 1 {
         args.push("install".into());
     }
@@ -799,6 +1021,29 @@ fn execute(
         binding("PATH", &path_env),
         "LANG=en_US.UTF-8".into(),
     ];
+    if let Some(sdk) = &apple_sdk {
+        environment.extend([
+            binding("DEVELOPER_DIR", developer.as_os_str()),
+            binding("SDKROOT", sdk.as_os_str()),
+        ]);
+    }
+    if let Some(dir) = ipc_dir.as_ref().filter(|_| worker_agent.is_none()) {
+        environment.push(binding("WICKET_IPC_DIR", dir.as_os_str()));
+    }
+    if gradle::launcher(program) {
+        // Gradle 9.5+ can select loopback without inspecting the host's interfaces.
+        environment.push("GRADLE_DAEMON_BIND_ADDRESS=127.0.0.1".into());
+    }
+    if gradle_in_process {
+        environment.extend(gradle::environment(&private_home, &private_tmp));
+        if let Some(agent) = &worker_agent {
+            environment.push(binding("GRADLE_OPTS", agent));
+            environment.push(binding("WICKET_GRADLE_AGENT", agent));
+        }
+        if let Some(root) = &android_sdk {
+            environment.push(binding("ANDROID_HOME", root.as_os_str()));
+        }
+    }
     if is_yarn {
         environment.extend(
             ["YARN_ENABLE_TELEMETRY=0", "YARN_ENABLE_GLOBAL_CACHE=false"].map(OsString::from),
@@ -836,13 +1081,28 @@ fn execute(
         preload.push(&broker.adapter);
         environment.push(preload);
     }
-    for (name, path) in sockets {
+    // What the proxy and each service ask the command to be told: the
+    // proxy's address, a host directory, a connection URL. Never a real
+    // credential.
+    if let Some(brokers) = &brokers {
+        environment.extend(brokers.environment());
+    }
+    for (name, path) in &service_sockets {
         environment.push(binding(
             &format!("WICKET_SERVICE_{}", name.to_ascii_uppercase()),
             path.as_os_str(),
         ));
     }
+    for (name, port) in &service_ports {
+        environment.push(binding(
+            &format!("WICKET_SERVICE_{}", name.to_ascii_uppercase()),
+            OsStr::new(&format!("127.0.0.1:{port}")),
+        ));
+    }
     if !listeners.is_empty() {
+        if listeners.len() == 1 {
+            environment.push("WICKET_LISTEN_FD=3".into());
+        }
         for (index, socket) in listeners.iter().enumerate() {
             let port = socket.local_addr()?.port();
             environment.push(format!("WICKET_LISTEN_FD_{port}={}", 3 + index).into());
@@ -854,19 +1114,60 @@ fn execute(
         fs::write(&dest, include_bytes!("listen.cjs"))?;
         environment.push(format!("NODE_OPTIONS=--require={}", dest.display()).into());
     }
+    // Credentials the launcher applies itself stay out of the sandbox, even
+    // when the account forwards a variable of that name. The keyring knows
+    // every name it was asked for.
+    let held = brokers
+        .as_ref()
+        .map(|b| b.base.keyring.names())
+        .unwrap_or_default();
+    for (name, fixed) in &forwarded {
+        // The launcher's own settings win over a forwarded variable.
+        let prefix = format!("{name}=");
+        if environment
+            .iter()
+            .any(|entry| entry.as_encoded_bytes().starts_with(prefix.as_bytes()))
+        {
+            continue;
+        }
+        if held.contains(name) {
+            eprintln!("wicket: {name} is not forwarded: the launcher holds it for this run");
+            continue;
+        }
+        if let Some(value) = fixed.clone().or_else(|| env::var_os(name)) {
+            environment.push(binding(name, &value));
+        }
+    }
     if let Some(a) = audit {
         a.event(
             "launch",
-            serde_json::json!({"executable":crate::audit::path(&command),"relay_sockets":sockets,"ephemeral_port":ephemeral_port}),
+            serde_json::json!({"executable":crate::audit::path(&command),"relay_sockets":service_sockets,"relay_ports":service_ports,"ephemeral_port":ephemeral_port}),
         )?;
     }
     let status = process::run_listeners(args, environment, &listeners)?;
     drop(listeners);
     if let Some(a) = audit {
-        a.event("child_exit", serde_json::json!({"status":status,"relay_activity":relays.as_ref().map(|r|r.activity())}))?;
+        let activity = brokers.as_ref().map(|b| b.activity());
+        let part = |name: &str| activity.as_ref().map(|a| a[name].clone());
+        a.event(
+            "child_exit",
+            serde_json::json!({
+                "status": status,
+                "egress_activity": part("egress"),
+                "relay_activity": part("services"),
+                "broker_notes": part("notes"),
+            }),
+        )?;
     }
-    if let Some(relays) = relays {
-        relays.stop();
+    if let Some(monitor) = monitor {
+        let denials = monitor.finish();
+        crate::denials::print(&denials);
+        if let Some(a) = audit {
+            a.event("denials", serde_json::json!(denials))?;
+        }
+    }
+    if let Some(brokers) = brokers {
+        brokers.stop();
     }
     drop(broker);
     if let Some(t) = trial {
@@ -956,6 +1257,48 @@ fn permissions_end_to_end() {
         }
     }
     run_fixture("permissions.py");
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires Docker; see lab/README.md"]
+fn lab_end_to_end() {
+    run_fixture("lab.py");
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a Gradle distribution and JDK; see tests/README.md"]
+fn gradle_build_end_to_end() {
+    run_toolchain_fixture("gradle.py");
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires JDK 24+, a Gradle distribution ZIP and JUnit; see tests/README.md"]
+fn gradle_workers_end_to_end() {
+    run_toolchain_fixture("gradle_workers.py");
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires selected local development toolchains; see tests/README.md"]
+fn devtools_end_to_end() {
+    run_toolchain_fixture("devtools.py");
+}
+
+#[cfg(test)]
+fn run_toolchain_fixture(file: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join(file);
+    let status = std::process::Command::new("/usr/bin/python3")
+        .arg("-IS")
+        .arg(path)
+        .arg(env::current_exe().unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 #[cfg(test)]

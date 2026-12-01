@@ -33,13 +33,22 @@ if (/^(?:npm-cli\.js|npm)$/.test(require('node:path').basename(process.argv[1] |
       if (Array.isArray(stdio)) {
         stdio = [...stdio];
         while (stdio.length < 3) stdio.push(null);
-        options.envPairs = pairs.map(pair => {
+        const alias = pairs.find(pair => pair.startsWith('WICKET_LISTEN_FD='));
+        const forwarded = [];
+        for (const pair of pairs) {
+          if (pair === alias) continue;
           const entry = /^(WICKET_LISTEN_FD_[0-9]+)=([0-9]+)$/.exec(pair);
-          if (!entry) return pair;
-          const childFd = stdio.length;
-          stdio.push(Number(entry[2]));
-          return entry[1] + '=' + childFd;
-        });
+          if (entry) {
+            const childFd = stdio.length;
+            stdio.push(Number(entry[2]));
+            forwarded.push(entry[1] + '=' + childFd);
+            if (alias === 'WICKET_LISTEN_FD=' + entry[2])
+              forwarded.push('WICKET_LISTEN_FD=' + childFd);
+          } else {
+            forwarded.push(pair);
+          }
+        }
+        options.envPairs = forwarded;
         options.stdio = stdio;
       }
     }

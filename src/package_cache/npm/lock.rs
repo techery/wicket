@@ -23,6 +23,8 @@ struct Entry {
     integrity: Option<String>,
     #[serde(default)]
     link: bool,
+    #[serde(default, rename = "inBundle")]
+    in_bundle: bool,
 }
 
 impl Entry {
@@ -142,6 +144,10 @@ pub(super) fn pins_for(
             problem.entry = Some(location.clone());
             problem
         };
+        // A bundled dependency arrives inside its parent's verified tarball.
+        if entry.in_bundle && entry.resolved.is_none() && !entry.link {
+            continue;
+        }
         let pin = entry.pin(registry, &prefix).map_err(at_entry)?;
         if unique
             .get(&pin.archive)

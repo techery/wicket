@@ -1,5 +1,5 @@
 //! Install the interactive hook without evaluating any user startup file.
-use crate::config::{Personal, literal, personal_dir};
+use crate::config::{Personal, literal, personal_dir, trusted};
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use std::{
@@ -60,7 +60,7 @@ impl Setup {
             );
             files.push(dir.join(".zshrc"));
         }
-        let dir = literal(&personal_dir(home))?;
+        let dir = trusted(&personal_dir(home))?;
         fs::create_dir_all(&dir)?;
         // Serialize installers on the stable directory, including when config.toml is replaced.
         let lock = File::open(&dir)?;
@@ -107,8 +107,9 @@ fn exists(path: &Path) -> Result<bool> {
 fn configure_wrappers(home: &Path) -> Result<()> {
     // Validate the existing policy and its file type before editing it.
     Personal::load(home)?;
-    let dir = personal_dir(home);
-    let path = dir.join("config.toml");
+    // Edit a linked settings file in place, keeping the link.
+    let path = trusted(&personal_dir(home).join("config.toml"))?;
+    let dir = path.parent().context("settings directory")?.to_owned();
     let existing = crate::config::read_text(&path)?;
     let mut doc: DocumentMut = existing.as_deref().unwrap_or("").parse()?;
     let shell = doc

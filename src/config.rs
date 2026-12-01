@@ -51,7 +51,9 @@ struct Rule {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Local {
-    requests: BTreeMap<String, crate::permissions::Profile>,
+    // What the project asks to reach. The type holds nothing else, so a
+    // project file cannot carry the account's keys.
+    requests: BTreeMap<String, crate::permissions::Grants>,
     defaults: Rule,
     files: Files,
     commands: BTreeMap<String, Rule>,
@@ -72,10 +74,32 @@ struct Shell {
     wrap: Vec<String>,
 }
 
+// Standing equivalents of --env, --apple-clt and --toolchain. A PATH wrapper
+// cannot take launcher options, so the account settings carry them.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Sandbox {
+    pass_env: Vec<String>,
+    apple_clt: bool,
+    toolchains: Vec<PathBuf>,
+    git_write: bool,
+    allow_pty: bool,
+    report_denials: bool,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Personal {
+    // The resolved settings file, which may sit behind a dotfile symlink.
+    #[serde(skip)]
+    source: PathBuf,
+    sandbox: Sandbox,
     policy_trust: Option<crate::permissions::Trust>,
+    // How this machine reaches the network, for every run: the proxy and
+    // the services of a profile, and the steps that fetch packages.
+    network: crate::permissions::Machine,
+    // Where named credentials come from, for every profile.
+    secrets: BTreeMap<String, crate::permissions::Program>,
     defaults: Rule,
     shell: Shell,
     commands: BTreeMap<String, Rule>,
@@ -154,10 +178,76 @@ pub fn literal(path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
+// Account settings often sit behind a dotfile manager's symlinks. Resolve the
+// links once and use the physical location. Callers confirm with `outside`
+// that it is not somewhere the sandboxed command can write.
+pub fn trusted(path: &Path) -> Result<PathBuf> {
+    ensure!(
+        path.is_absolute() && !path.components().any(|p| p == Component::ParentDir),
+        "expected an absolute settings path without '..': {}",
+        path.display()
+    );
+    for part in path.ancestors() {
+        match fs::symlink_metadata(part) {
+            Ok(_) => {
+                let mut resolved = policy::canonical(part)?;
+                resolved.extend(path.strip_prefix(part)?.components());
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            Err(e) => return Err(e).with_context(|| format!("inspect {}", part.display())),
+        }
+    }
+    bail!("no existing ancestor for settings path")
+}
+
+/// A program the launcher runs outside the sandbox must not be one the
+/// sandboxed command can replace. Tools are often installed as links, so
+/// the file the name leads to is the one that is checked.
+fn outside_program(root: &Path, program: &Path) -> Result<()> {
+    let resolved = fs::canonicalize(program)
+        .with_context(|| format!("a program the settings name: {}", program.display()))?;
+    outside(root, &resolved)
+}
+
+pub fn outside(root: &Path, file: &Path) -> Result<()> {
+    ensure!(
+        !file.starts_with(root) && !(file.exists() && policy::contains(root, file)?),
+        "project contains trusted settings or shims: {}",
+        file.display()
+    );
+    Ok(())
+}
+
+// Values the launcher sets itself, and loader variables, are never forwarded.
+pub fn env_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            && !matches!(name, "HOME" | "TMPDIR" | "PATH")
+            && !name.starts_with("WICKET_")
+            && !name.starts_with("DYLD_"),
+        "cannot pass environment variable {name:?} to the command"
+    );
+    Ok(())
+}
+
 impl Personal {
     pub fn load(home: &Path) -> Result<Self> {
-        let path = literal(&personal_dir(home).join("config.toml"))?;
+        let path = trusted(&personal_dir(home).join("config.toml"))?;
         let mut config: Self = read(&path)?.unwrap_or_default();
+        for name in &config.sandbox.pass_env {
+            env_name(name).with_context(|| path.display().to_string())?;
+        }
+        for prefix in &config.sandbox.toolchains {
+            ensure!(
+                prefix.is_absolute(),
+                "expected an absolute toolchain prefix in {}: {}",
+                path.display(),
+                prefix.display()
+            );
+        }
         for (key, project) in std::mem::take(&mut config.projects) {
             let physical = literal(&key)?;
             ensure!(
@@ -178,6 +268,7 @@ impl Personal {
                 path.display()
             );
         }
+        config.source = path;
         Ok(config)
     }
     pub fn requires_signer(&self) -> bool {
@@ -190,9 +281,17 @@ impl Personal {
 
 #[derive(Debug, Default)]
 pub struct Limits {
+    pub list_dirs: Vec<PathBuf>,
     pub writes: Vec<PathBuf>,
     pub deny_read: BTreeSet<PathBuf>,
     pub deny_write: BTreeSet<PathBuf>,
+    // Let Git record work in the project repository. Hooks, configuration and
+    // redirects stay fixed.
+    pub git_write: bool,
+    // Let the command create pseudo-terminals. It cannot open existing ones.
+    pub allow_pty: bool,
+    // Marker attached to kernel denials for the optional report.
+    pub denial_tag: Option<String>,
 }
 
 pub struct Effective {
@@ -206,7 +305,15 @@ pub struct Effective {
     pub policy_name: Option<String>,
     pub request: Option<crate::requests::Request>,
     pub policy: Option<crate::permissions::Loaded>,
+    // The account's network settings with the selected profile's laid over
+    // them, and every program that prints a credential.
+    pub machine: crate::permissions::Machine,
+    pub secrets: BTreeMap<String, crate::permissions::Program>,
     pub strict_npm: bool,
+    pub pass_env: Vec<String>,
+    pub apple_clt: bool,
+    pub toolchains: Vec<PathBuf>,
+    pub report_denials: bool,
     pub trace: Vec<String>,
 }
 
@@ -255,7 +362,13 @@ impl Effective {
             policy: None,
             policy_name: None,
             request: None,
+            machine: Default::default(),
+            secrets: BTreeMap::new(),
             strict_npm: false,
+            pass_env: Vec::new(),
+            apple_clt: false,
+            toolchains: Vec::new(),
+            report_denials: false,
             trace: Vec::new(),
         }
     }
@@ -372,7 +485,7 @@ impl Effective {
         command: &[OsString],
         local: bool,
     ) -> Result<()> {
-        let keys = matching_keys(cmds, command)?;
+        let keys = matching_keys(cmds, command, local)?;
         for key in &keys {
             if let Some(rule) = cmds.get(key) {
                 self.apply(rule, base, local, key)?;
@@ -385,7 +498,14 @@ impl Effective {
     }
 }
 
-fn matching_keys<T>(rules: &BTreeMap<String, T>, command: &[OsString]) -> Result<Vec<String>> {
+// Directory rules only narrow, so they also apply to a tool started by path
+// (`/bin/sh`, `./node_modules/.bin/vite`). Account rules and project requests
+// can grant, and they match the bare command name only.
+fn matching_keys<T>(
+    rules: &BTreeMap<String, T>,
+    command: &[OsString],
+    by_name: bool,
+) -> Result<Vec<String>> {
     for key in rules.keys() {
         let parts: Vec<_> = key.split(' ').collect();
         ensure!(
@@ -404,6 +524,14 @@ fn matching_keys<T>(rules: &BTreeMap<String, T>, command: &[OsString]) -> Result
     let Some(program) = command[0].to_str() else {
         return Ok(vec![]);
     };
+    let program = if by_name {
+        Path::new(program)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(program)
+    } else {
+        program
+    };
     let keys = if rules
         .keys()
         .any(|k| k.split_once(' ').is_some_and(|(p, _)| p == program))
@@ -412,17 +540,67 @@ fn matching_keys<T>(rules: &BTreeMap<String, T>, command: &[OsString]) -> Result
             key.strip_prefix(program)
                 .is_some_and(|rest| rest.starts_with(" run "))
         });
-        keys(command, scripts)?
+        keys(program, &command[1..], scripts)?
     } else {
         vec![program.to_owned()]
     };
     Ok(keys)
 }
 
-fn npm_positional<'a>(
+fn positional<'a>(
+    program: &str,
     args: &mut std::slice::Iter<'a, OsString>,
     options_ended: &mut bool,
 ) -> Result<Option<&'a str>> {
+    let (valued, plain): (&[&str], &[&str]) = if program == "pnpm" {
+        (
+            &[
+                "--filter",
+                "-F",
+                "--filter-prod",
+                "--dir",
+                "-C",
+                "--reporter",
+                "--loglevel",
+            ],
+            &[
+                "--recursive",
+                "-r",
+                "--workspace-root",
+                "-w",
+                "--offline",
+                "--ignore-scripts",
+                "--silent",
+                "-s",
+                "--frozen-lockfile",
+                "--parallel",
+                "--stream",
+                "--if-present",
+            ],
+        )
+    } else {
+        (
+            &[
+                "--prefix",
+                "--workspace",
+                "-w",
+                "--registry",
+                "--userconfig",
+            ],
+            &[
+                "--global",
+                "-g",
+                "--offline",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+                "--silent",
+                "-s",
+                "--verbose",
+                "--workspaces",
+            ],
+        )
+    };
     while let Some(arg) = args.next() {
         let Some(s) = arg.to_str() else {
             return Ok(None);
@@ -432,34 +610,30 @@ fn npm_positional<'a>(
         }
         match s {
             "--" => *options_ended = true,
-            "--prefix" | "--workspace" | "-w" | "--registry" | "--userconfig" => {
-                ensure!(args.next().is_some(), "missing argument for npm {s}");
+            _ if valued.contains(&s) => {
+                ensure!(args.next().is_some(), "missing argument for {program} {s}");
             }
-            "--global" | "-g" | "--offline" | "--ignore-scripts" | "--no-audit" | "--no-fund"
-            | "--silent" | "-s" | "--verbose" | "--workspaces" => {}
+            _ if plain.contains(&s) => {}
             _ if s.starts_with("--") && s.contains('=') => {}
             _ if args.len() == 0 => return Ok(None),
             _ => bail!(
-                "cannot resolve npm command selector after {s:?}; put the command and script name first"
+                "cannot resolve {program} command selector after {s:?}; put the command and script name first"
             ),
         }
     }
     Ok(None)
 }
 
-fn keys(command: &[OsString], match_scripts: bool) -> Result<Vec<String>> {
-    let Some(program) = command[0].to_str() else {
-        return Ok(vec![]);
-    };
+fn keys(program: &str, rest: &[OsString], match_scripts: bool) -> Result<Vec<String>> {
     if program.contains('/') {
         return Ok(vec![]);
     }
     let mut keys = vec![program.to_owned()];
-    let mut args = command[1..].iter();
+    let mut args = rest.iter();
     let mut options_ended = false;
-    let subcommand = if program == "npm" {
-        npm_positional(&mut args, &mut options_ended)?
-    } else if program == "yarn" && command.len() == 1 {
+    let subcommand = if matches!(program, "npm" | "pnpm") {
+        positional(program, &mut args, &mut options_ended)?
+    } else if program == "yarn" && rest.is_empty() {
         Some("install")
     } else {
         args.next().and_then(|s| s.to_str())
@@ -485,8 +659,8 @@ fn keys(command: &[OsString], match_scripts: bool) -> Result<Vec<String>> {
         }
         keys.push(format!("{program} {verb}"));
         if match_scripts && verb == "run" && matches!(program, "npm" | "pnpm" | "yarn") {
-            let script = if program == "npm" {
-                npm_positional(&mut args, &mut options_ended)?
+            let script = if matches!(program, "npm" | "pnpm") {
+                positional(program, &mut args, &mut options_ended)?
             } else {
                 args.next().and_then(|s| s.to_str())
             };
@@ -548,7 +722,9 @@ pub fn resolve_named(
     scopes.reverse();
     let mut result = Effective::baseline(root.clone(), cwd.clone());
     if global.shell.strict_npm_ci && command.first().is_some_and(|s| s == "npm") {
-        result.strict_npm = keys(command, false)?.iter().any(|k| k == "npm ci");
+        result.strict_npm = keys("npm", &command[1..], false)?
+            .iter()
+            .any(|k| k == "npm ci");
         if result.strict_npm {
             result
                 .trace
@@ -560,6 +736,26 @@ pub fn resolve_named(
         file.display(),
         if file.exists() { "" } else { " (absent)" }
     ));
+    let settings = trusted(&personal_dir(home))?;
+    if !global.source.as_os_str().is_empty() {
+        outside(&root, &global.source)?;
+    }
+    result.pass_env = global.sandbox.pass_env.clone();
+    result.apple_clt = global.sandbox.apple_clt;
+    result.toolchains = global.sandbox.toolchains.clone();
+    result.limits.git_write = global.sandbox.git_write;
+    result.limits.allow_pty = global.sandbox.allow_pty;
+    result.report_denials = global.sandbox.report_denials;
+    if !result.pass_env.is_empty()
+        || result.apple_clt
+        || !result.toolchains.is_empty()
+        || result.limits.git_write
+    {
+        result.trace.push(format!(
+            "  sandbox: pass_env={:?} apple_clt={} toolchains={:?} git_write={}",
+            result.pass_env, result.apple_clt, result.toolchains, result.limits.git_write
+        ));
+    }
     result
         .apply(&global.defaults, &root, false, "defaults")
         .with_context(|| file.display().to_string())?;
@@ -590,11 +786,18 @@ pub fn resolve_named(
             requested.is_none_or(|r| r == Access::Off),
             "selected policy cannot be combined with an unrestricted or public registry grant"
         );
-        result.policy = Some(crate::permissions::load(
-            home,
-            name,
-            global.policy_trust.as_ref(),
-        )?);
+        let loaded = crate::permissions::load(home, name, global.policy_trust.as_ref())?;
+        for file in loaded
+            .files
+            .iter()
+            .chain(loaded.profile.machine.trust_files())
+        {
+            outside(&root, file)?;
+        }
+        for program in loaded.profile.programs() {
+            outside_program(&root, &program)?;
+        }
+        result.policy = Some(loaded);
     }
     let mut layers = Vec::new();
     for dir in scopes {
@@ -604,7 +807,7 @@ pub fn resolve_named(
         let path = dir.join(".wicket.toml");
         if let Some(mut local) = read::<Local>(&path)? {
             if !local.requests.is_empty() {
-                for selector in matching_keys(&local.requests, command)? {
+                for selector in matching_keys(&local.requests, command, false)? {
                     if let Some(profile) = local.requests.remove(&selector) {
                         ensure!(
                             result.request.is_none(),
@@ -629,24 +832,38 @@ pub fn resolve_named(
         );
         if let Some(policy) = &result.policy {
             ensure!(
-                policy.profile.npm_registry.is_none(),
+                policy.profile.identities.npm_registry.is_none(),
                 "runtime request conflicts with registry profile"
             );
-            req.check(format!("profile {}", policy.name), &policy.profile);
+            req.check(
+                format!("profile {}", policy.name),
+                &policy.profile.ceiling(),
+            );
         } else if local_approval {
+            outside(&root, &req.receipt(home)?)?;
             req.check_receipt(home)?;
         }
         result.trace.push(req.description());
         if req.approval.is_some() {
             result.network = Access::Profile;
             if let Some(policy) = &mut result.policy {
-                policy.profile = req.permissions.clone();
+                // The request's grants, with the account's side kept for
+                // what they still reach.
+                policy.profile = policy.profile.narrowed(&req.permissions);
             } else {
+                // Such a service is defined by a profile, with its
+                // credential. An approval alone has nothing to start.
+                ensure!(
+                    req.permissions.use_services.is_empty(),
+                    "the request uses services {:?}, which an account profile defines: select that profile with --policy",
+                    req.permissions.use_services
+                );
                 result.policy = Some(crate::permissions::Loaded {
                     name: "project_request".into(),
                     digest: req.sha256.clone(),
                     signer: None,
-                    profile: req.permissions.clone(),
+                    files: Vec::new(),
+                    profile: crate::permissions::Profile::of(req.permissions.clone()),
                 });
             }
         } else {
@@ -658,6 +875,39 @@ pub fn resolve_named(
         result.trace.push(format!("CLI: {}", access.name()));
     }
     result.requested_network = result.network;
+    // The account's network is the base for whatever the launcher connects
+    // to. A selected profile adds to it.
+    global
+        .network
+        .validate()
+        .context("[network] in the account settings")?;
+    for (name, program) in &global.secrets {
+        ensure!(
+            crate::permissions::identifier(name),
+            "invalid secret name {name:?}"
+        );
+        program
+            .validate()
+            .with_context(|| format!("secret {name} in the account settings"))?;
+    }
+    for file in global.network.trust_files() {
+        outside(&root, &literal(file)?)?;
+    }
+    let printing = global
+        .secrets
+        .values()
+        .filter_map(|program| program.command.first().map(PathBuf::from));
+    for program in global.network.programs().chain(printing) {
+        outside_program(&root, &program)?;
+    }
+    result.machine = global.network.clone();
+    result.secrets = global.secrets.clone();
+    if let Some(policy) = &result.policy {
+        result.machine = result.machine.overlaid(&policy.profile.machine);
+        result
+            .secrets
+            .extend(policy.profile.identities.secrets.clone());
+    }
     for (dir, path, local) in layers {
         result.trace.push(format!("directory {}", path.display()));
         result
@@ -674,7 +924,7 @@ pub fn resolve_named(
         .limits
         .deny_write
         .insert(home.join(".cache/node/corepack/v1/yarn"));
-    for sensitive in [personal_dir(home), shim_dir(home), cache] {
+    for sensitive in [personal_dir(home), settings, shim_dir(home), cache] {
         // Check existing ancestors by inode too (APFS alternate path spellings).
         for p in sensitive.ancestors() {
             if p.exists() && policy::contains(&root, p)? {
@@ -764,7 +1014,7 @@ mod tests {
         fs::write(&file, "[requests.'npm test']\nlisten_ephemeral=true").unwrap();
         let narrowed = resolve_at(&project);
         assert_eq!(narrowed.network, Access::Profile);
-        assert!(!narrowed.policy.unwrap().profile.connect_ephemeral);
+        assert!(!narrowed.policy.unwrap().profile.grants.connect_ephemeral);
         fs::write(&file, format!("{declaration}\n[defaults]\nnetwork='off'")).unwrap();
         assert_eq!(resolve_at(&project).network, Access::Off);
         fs::write(&file, declaration).unwrap();
@@ -809,7 +1059,7 @@ mod tests {
         .unwrap();
         assert_eq!(dev.network, Access::Profile);
         assert_eq!(
-            dev.policy.unwrap().profile.listen_local,
+            dev.policy.unwrap().profile.grants.listen_local,
             BTreeSet::from([5173])
         );
         let build = resolve(
@@ -927,6 +1177,80 @@ mod tests {
             assert_eq!(result.root, root);
             assert_eq!(result.cwd, cwd);
             assert!(result.limits.deny_read.contains(&root.join("secret")));
+        }
+    }
+
+    #[test]
+    fn directory_rules_follow_a_tool_started_by_path_and_pnpm_options() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let project = home.join("project");
+        fs::create_dir_all(personal_dir(&home)).unwrap();
+        fs::create_dir(&project).unwrap();
+        fs::write(
+            project.join(".wicket.toml"),
+            "[commands.sh]\nwrite_only=[]\n[commands.'pnpm run build']\nwrite_only=[]\n",
+        )
+        .unwrap();
+        fs::write(
+            personal_dir(&home).join("config.toml"),
+            "[commands.sh]\nnetwork='full'\n",
+        )
+        .unwrap();
+        let plan = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            resolve(&home, &project, None, &args, None).unwrap()
+        };
+        let named = plan(&["sh", "-c", "true"]);
+        assert!(named.limits.writes.is_empty());
+        assert_eq!(named.network, Access::Full);
+        // The directory narrowing applies; the account grant does not.
+        let by_path = plan(&["/bin/sh", "-c", "true"]);
+        assert!(by_path.limits.writes.is_empty());
+        assert_eq!(by_path.network, Access::Off);
+        for args in [
+            &["pnpm", "--filter", "web", "run", "build"][..],
+            &["pnpm", "-r", "run", "build"],
+            &["./node_modules/.bin/pnpm", "run", "build"],
+        ] {
+            assert!(plan(args).limits.writes.is_empty(), "{args:?}");
+        }
+        assert_eq!(
+            plan(&["pnpm", "run", "test"]).limits.writes,
+            std::slice::from_ref(&project)
+        );
+    }
+
+    #[test]
+    fn linked_account_settings_load_unless_they_resolve_into_the_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let dotfiles = home.join("dotfiles");
+        let project = home.join("project");
+        fs::create_dir_all(dotfiles.join("config/wicket")).unwrap();
+        fs::create_dir(&project).unwrap();
+        fs::write(
+            dotfiles.join("config/wicket/shared.toml"),
+            "[defaults]\nnetwork='full'\n[sandbox]\npass_env=['NODE_ENV']\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(dotfiles.join("config"), home.join(".config")).unwrap();
+        std::os::unix::fs::symlink("shared.toml", personal_dir(&home).join("config.toml")).unwrap();
+        let cmd = ["true".into()];
+        let plan = resolve(&home, &project, None, &cmd, None).unwrap();
+        assert_eq!(plan.network, Access::Full);
+        assert_eq!(plan.pass_env, ["NODE_ENV"]);
+        let error = resolve(&home, &dotfiles, None, &cmd, None).err().unwrap();
+        assert!(format!("{error:#}").contains("project contains trusted settings"));
+        for name in [
+            "PATH",
+            "WICKET_LISTEN_FD",
+            "DYLD_INSERT_LIBRARIES",
+            "1A",
+            "A B",
+            "",
+        ] {
+            assert!(env_name(name).is_err(), "{name}");
         }
     }
 

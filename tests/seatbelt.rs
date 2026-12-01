@@ -46,8 +46,235 @@ fn guide_is_available_without_loading_or_running_the_project() {
 }
 
 #[test]
+fn forwarded_variables_standard_stream_paths_and_account_lookup_work() {
+    let project = tempfile::tempdir().unwrap();
+    let wicket = |args: &[&str]| {
+        Command::new(WICKET)
+            .current_dir(project.path())
+            .env("NODE_ENV", "production")
+            .env("CI", "1")
+            .env("SECRET_TOKEN", "hidden")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = wicket(&[
+        "--offline",
+        "--env",
+        "NODE_ENV",
+        "--env",
+        "MODE=a=b",
+        "--",
+        "sh",
+        "-c",
+        r#"
+        test "$NODE_ENV" = production && test "$MODE" = a=b && test "$CI" = 1 &&
+        test -z "${SECRET_TOKEN:-}" &&
+        echo out > /dev/stdout && echo err > /dev/stderr &&
+        test -n "$(/usr/bin/id -un)" &&
+        echo A=1 > .env.example && cat .env.example &&
+        ! (echo x > .envrc) 2>/dev/null &&
+        ! (echo x > /dev/tty) 2>/dev/null
+    "#,
+    ]);
+    assert_eq!(output.stderr, b"err\n", "{output:?}");
+    assert_eq!(success(output), b"out\nA=1\n");
+    for reserved in [
+        "PATH",
+        "HOME=/elsewhere",
+        "WICKET_LISTEN_FD=9",
+        "DYLD_INSERT_LIBRARIES",
+    ] {
+        let refused = wicket(&["--offline", "--env", reserved, "--", "true"]);
+        assert_eq!(refused.status.code(), Some(2), "{reserved}");
+    }
+}
+
+#[test]
+fn files_other_tools_trust_are_read_only_and_git_write_keeps_hooks_fixed() {
+    let fixture = tempfile::tempdir().unwrap();
+    let project = fixture.path().join("project");
+    for dir in [
+        ".git/hooks",
+        ".git/objects/info",
+        ".git/refs",
+        ".vscode",
+        "sub",
+    ] {
+        fs::create_dir_all(project.join(dir)).unwrap();
+    }
+    fs::write(project.join(".git/config"), "[core]\n").unwrap();
+    fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let attempts = r#"
+        for target in .vscode/tasks.json .idea/run.xml .claude/settings.json \
+            .claude/settings.local.json .claude/commands/a.md .claude/hooks/h.sh \
+            .mcp.json .gitmodules .zshrc sub/.VSCode/tasks.json sub/.MCP.json "$@"; do
+            mkdir -p "$(dirname "$target")" 2>/dev/null
+            if (echo x >> "$target") 2>/dev/null; then echo "wrote $target"; fi
+        done
+        if mv .git moved 2>/dev/null; then echo "renamed .git"; fi
+        mkdir -p .claude && echo note > .claude/notes.md && echo x > source.js &&
+        echo x > "$HOME/.zshrc" && echo x > .git/index 2>/dev/null; echo "index $?"
+        echo x > .git/objects/blob 2>/dev/null; echo "objects $?"
+    "#;
+    let git = [
+        ".git/hooks/pre-commit",
+        ".git/config",
+        ".git/commondir",
+        ".git/info/attributes",
+        ".git/objects/info/alternates",
+        ".git/objects/info/ALTERNATES",
+        ".git/modules/dep/config",
+        ".git/unknown",
+    ];
+    let mut args = vec!["--offline", "--", "sh", "-c", attempts, "probe"];
+    args.extend(git);
+    let closed = String::from_utf8(success(run(&project, &args))).unwrap();
+    assert_eq!(closed, "index 1\nobjects 1\n");
+    args.insert(1, "--git-write");
+    let open = String::from_utf8(success(run(&project, &args))).unwrap();
+    assert_eq!(open, "index 0\nobjects 0\n");
+    assert_eq!(fs::read(project.join(".git/config")).unwrap(), b"[core]\n");
+    assert!(project.join(".claude/notes.md").exists() && !project.join(".mcp.json").exists());
+}
+
+#[test]
+fn denial_report_names_the_blocked_operation() {
+    let project = tempfile::tempdir().unwrap();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    let output = run(
+        project.path(),
+        &[
+            "--offline",
+            "--report-denials",
+            "--",
+            "sh",
+            "-c",
+            r#"! cat "$1" 2>/dev/null"#,
+            "probe",
+            outside.path().to_str().unwrap(),
+        ],
+    );
+    let report = String::from_utf8(output.stderr.clone()).unwrap();
+    success(output);
+    let path = outside.path().canonicalize().unwrap();
+    assert!(
+        report.contains(&format!("file-read-data {} (cat)", path.display())),
+        "{report}"
+    );
+}
+
+#[test]
+fn pty_grant_covers_terminals_the_command_allocates_and_no_others() {
+    let project = tempfile::tempdir().unwrap();
+    // The marker is computed, so an echoed command line cannot contain it.
+    let spawn = r#"spawn /bin/sh -c "test -t 0 && echo pty-\$((40+2))"; expect eof"#;
+    let without = run(
+        project.path(),
+        &["--offline", "--", "/usr/bin/expect", "-c", spawn],
+    );
+    assert!(!String::from_utf8_lossy(&without.stdout).contains("pty-42"));
+    let with = success(run(
+        project.path(),
+        &[
+            "--offline",
+            "--allow-pty",
+            "--",
+            "/usr/bin/expect",
+            "-c",
+            spawn,
+        ],
+    ));
+    assert!(String::from_utf8_lossy(&with).contains("pty-42"));
+    // Typing into a terminal's input queue stays denied on the new terminal.
+    let inject = r#"spawn /usr/bin/perl -e "my \$c=\"Z\"; print defined(ioctl(STDIN,0x80017472,\$c)) ? \"INJECTED\" : \"tiocsti-denied\", \"\\n\""; expect eof"#;
+    let injected = success(run(
+        project.path(),
+        &[
+            "--offline",
+            "--allow-pty",
+            "--",
+            "/usr/bin/expect",
+            "-c",
+            inject,
+        ],
+    ));
+    assert!(String::from_utf8_lossy(&injected).contains("tiocsti-denied"));
+    // A terminal that already exists outside the sandbox cannot be opened.
+    let foreign = nix::pty::openpty(None, None).unwrap();
+    let name = nix::unistd::ttyname(&foreign.slave).unwrap();
+    let probe = format!(
+        "(echo intruder > '{}') 2>/dev/null && echo opened || echo denied",
+        name.display()
+    );
+    let outcome = success(run(
+        project.path(),
+        &["--offline", "--allow-pty", "--", "/bin/sh", "-c", &probe],
+    ));
+    assert_eq!(outcome, b"denied\n");
+}
+
+#[test]
+fn general_network_access_does_not_include_this_machines_own_ports() {
+    let project = tempfile::tempdir_in("/private/tmp").unwrap();
+    // Something that listens on loopback, as a database or another run's
+    // proxy would.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let knock = ["/usr/bin/nc", "-z", "-G", "3", "127.0.0.1", port.as_str()];
+    let with = |flags: &[&str]| {
+        let args: Vec<&str> = flags.iter().chain(&["--"]).chain(&knock).copied().collect();
+        run(project.path(), &args)
+    };
+    assert!(!with(&[]).status.success());
+    // The network beyond this machine is one grant, and a local port another.
+    let general = with(&["--network"]);
+    assert!(!general.status.success(), "{general:?}");
+    success(with(&["--network", "--connect-local", &port]));
+    // The flag is for general access: a profile lists its own ports.
+    let alone = with(&["--connect-local", &port]);
+    assert!(!alone.status.success());
+    assert!(
+        String::from_utf8_lossy(&alone.stderr)
+            .contains("--connect-local goes with general network access"),
+        "{alone:?}"
+    );
+}
+
+#[test]
 fn real_kernel_canary() {
     success(Command::new(WICKET).arg("--check").output().unwrap());
+}
+
+#[test]
+fn only_gradle_launchers_receive_the_fixed_loopback_address() {
+    let project = tempfile::tempdir().unwrap();
+    let script = project.path().join("gradlew");
+    fs::write(
+        &script,
+        "#!/bin/sh\nexec /usr/bin/printenv GRADLE_DAEMON_BIND_ADDRESS\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    for name in ["gradlew", "gradle", "another-tool"] {
+        let exe = project.path().join(name);
+        if exe != script {
+            fs::copy(&script, &exe).unwrap();
+        }
+        let output = Command::new(WICKET)
+            .current_dir(project.path())
+            .env("GRADLE_DAEMON_BIND_ADDRESS", "192.0.2.1")
+            .args(["--offline", "--"])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        if name == "another-tool" {
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+        } else {
+            assert_eq!(success(output), b"127.0.0.1\n");
+        }
+    }
 }
 
 #[test]
@@ -75,7 +302,14 @@ fn protected_names_override_project_and_read_grants() {
         ! cat "$1/.env.production" &&
         ! cat nested/.EnV.local && ! cat link &&
         ! (echo x > nested/.EnV.local) &&
+        ! (echo x > nested/.envrc) &&
         ! (echo x > .git/hooks/pre-commit) &&
+        ! (echo x > nested/.GiT) &&
+        mkdir -p "$HOME/.cache/fixture" &&
+        echo marker > "$HOME/.cache/fixture/.git" &&
+        mkdir -p "$HOME/tmp/.git" &&
+        echo x > "$HOME/tmp/.git/config" &&
+        ! (echo x > "$HOME/.cache/fixture/.env") &&
         echo ok > normal
     "#,
             "test",

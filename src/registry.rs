@@ -1,18 +1,14 @@
 //! A per-run HTTP origin gateway. No CONNECT, absolute request targets,
 //! redirects, client-selected DNS, or opaque tunnels to shared CDN addresses.
+//! The registry is reached the way the account's network settings say:
+//! through the organisation's proxy and with its certificate authorities,
+//! where there are any.
 use std::{
-    collections::BTreeSet,
-    convert::Infallible,
-    fs,
-    net::{IpAddr, SocketAddr},
-    os::unix::net::UnixListener,
-    path::PathBuf,
-    sync::Arc,
-    thread,
-    time::Duration,
+    collections::BTreeSet, convert::Infallible, fs, os::unix::net::UnixListener, path::PathBuf,
+    sync::Arc, thread, time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result};
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -22,15 +18,12 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::{
-    net::{TcpStream, lookup_host},
     runtime,
     sync::{Semaphore, oneshot},
     time::timeout,
 };
-use tokio_rustls::{
-    TlsConnector,
-    rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
-};
+use tokio_rustls::rustls::pki_types::ServerName;
+use wicket_net::Network;
 
 const REGISTRY: &str = "registry.npmjs.org";
 type Body = BoxBody<Bytes, hyper::Error>;
@@ -44,23 +37,22 @@ pub struct Broker {
     worker: Option<thread::JoinHandle<()>>,
 }
 
-pub(crate) fn public_tls() -> TlsConnector {
-    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    TlsConnector::from(Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    ))
-}
-
 impl Broker {
-    pub fn start(dir: tempfile::TempDir) -> Result<Self> {
-        Self::start_with(dir, None)
+    pub fn start(dir: tempfile::TempDir, network: Arc<Network>) -> Result<Self> {
+        Self::start_with(dir, None, network)
     }
-    pub fn restricted(dir: tempfile::TempDir, paths: BTreeSet<String>) -> Result<Self> {
-        Self::start_with(dir, Some(Arc::new(paths)))
+    pub fn restricted(
+        dir: tempfile::TempDir,
+        paths: BTreeSet<String>,
+        network: Arc<Network>,
+    ) -> Result<Self> {
+        Self::start_with(dir, Some(Arc::new(paths)), network)
     }
-    fn start_with(dir: tempfile::TempDir, paths: Option<Arc<BTreeSet<String>>>) -> Result<Self> {
+    fn start_with(
+        dir: tempfile::TempDir,
+        paths: Option<Arc<BTreeSet<String>>>,
+        network: Arc<Network>,
+    ) -> Result<Self> {
         let socket = dir.path().join("registry.sock");
         let adapter = dir.path().join("transport.cjs");
         fs::write(&adapter, include_bytes!("registry.cjs"))?;
@@ -73,7 +65,6 @@ impl Broker {
             let _enter = runtime.enter();
             tokio::net::UnixListener::from_std(listener)?
         };
-        let tls = public_tls();
         let (stop, mut stopped) = oneshot::channel();
         let worker = thread::Builder::new().name("wicket-registry".into()).spawn(move || {
             runtime.block_on(async {
@@ -84,11 +75,11 @@ impl Broker {
                         accepted = listener.accept() => {
                             let Ok((socket, _)) = accepted else { break };
                             let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
-                            let tls = tls.clone();
+                            let network = network.clone();
                             let paths=paths.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                let service = service_fn(move |req| serve(req, tls.clone(),paths.clone()));
+                                let service = service_fn(move |req| serve(req, network.clone(),paths.clone()));
                                 let mut http = hyper::server::conn::http1::Builder::new();
                                 http.keep_alive(false).max_buf_size(32 * 1024)
                                     .timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(10));
@@ -129,8 +120,14 @@ fn permitted<B>(req: &Request<B>) -> bool {
         .next()
         .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(REGISTRY.as_bytes()))
         && hosts.next().is_none();
+    // An install reads with GET and HEAD. Its only POSTs are the audit calls.
+    let method_ok = match *req.method() {
+        Method::GET | Method::HEAD => true,
+        Method::POST => req.uri().path().starts_with("/-/npm/v1/security/"),
+        _ => false,
+    };
     host_ok
-        && matches!(*req.method(), Method::GET | Method::HEAD | Method::POST)
+        && method_ok
         && req.uri().scheme().is_none()
         && req.uri().authority().is_none()
         && req.uri().path().starts_with('/')
@@ -151,7 +148,7 @@ fn reply(status: StatusCode, message: &'static str) -> Response<Body> {
 
 async fn serve(
     req: Request<Incoming>,
-    tls: TlsConnector,
+    network: Arc<Network>,
     paths: Option<Arc<BTreeSet<String>>>,
 ) -> Result<Response<Body>, Infallible> {
     if !permitted(&req)
@@ -164,7 +161,7 @@ async fn serve(
             "wicket: only the HTTPS npm registry is allowed\n",
         ));
     }
-    let response = match forward(req, tls).await {
+    let response = match forward(req, &network).await {
         Ok(response) => response,
         Err(error) => {
             eprintln!("wicket: registry connection: {error:#}");
@@ -177,53 +174,11 @@ async fn serve(
     Ok(response)
 }
 
-// A local DNS override must not turn the trusted broker into a LAN client.
-fn public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            !(ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_documentation()
-                || a == 0
-                || a >= 224
-                || (a == 100 && (64..=127).contains(&b))
-                || (a == 198 && (b == 18 || b == 19))
-                || (a == 192 && ((b == 0 && c == 0) || (b == 88 && c == 99))))
-        }
-        IpAddr::V6(ip) => {
-            let [a, b, ..] = ip.segments();
-            (0x2000..=0x3fff).contains(&a)
-                && a != 0x2002
-                && !(a == 0x2001 && (b < 0x200 || b == 0xdb8))
-                && a != 0x3fff
-        }
-    }
-}
-
-async fn connect() -> Result<TcpStream> {
-    let addrs: Vec<SocketAddr> = lookup_host(("registry.npmjs.org.", 443))
-        .await?
-        .filter(|a| public_ip(a.ip()))
-        .collect();
-    ensure!(!addrs.is_empty(), "registry DNS returned no public address");
-    let mut last = None;
-    for address in addrs {
-        match timeout(Duration::from_secs(3), TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => return Ok(stream),
-            Ok(Err(error)) => last = Some(error),
-            Err(_) => {}
-        }
-    }
-    Err(anyhow!("registry TCP connection failed: {last:?}"))
-}
-
 #[cfg(test)]
 pub(crate) static UPSTREAM_REQUESTS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-pub(crate) async fn forward<B>(req: Request<B>, tls: TlsConnector) -> Result<Response<Body>>
+pub(crate) async fn forward<B>(req: Request<B>, network: &Network) -> Result<Response<Body>>
 where
     B: hyper::body::Body + Send + 'static + Unpin,
     B::Data: Send,
@@ -232,8 +187,11 @@ where
     #[cfg(test)]
     UPSTREAM_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (mut sender, connection) = timeout(Duration::from_secs(20), async {
-        let stream = connect().await?;
-        let tls = tls
+        // The address rules, the forward proxy and the certificate
+        // authorities are the network's, as for everything else.
+        let stream = network.dial(REGISTRY, 443).await?;
+        let tls = network
+            .tls()
             .connect(ServerName::try_from(REGISTRY)?, stream)
             .await
             .context("registry TLS")?;
@@ -315,6 +273,9 @@ mod tests {
             ("GET", "/", "127.0.0.1"),
             ("GET", "/", "registry.npmjs.org:8080"),
             ("CONNECT", "registry.npmjs.org:443", REGISTRY),
+            ("POST", "/-/npm/v1/tokens", REGISTRY),
+            ("POST", "/-/v1/login", REGISTRY),
+            ("PUT", "/pkg", REGISTRY),
             ("GET", "https://example.org/pkg", REGISTRY),
             ("GET", "//example.org/pkg", REGISTRY),
         ] {
@@ -336,6 +297,7 @@ mod tests {
 
     #[test]
     fn upstream_addresses_must_be_public() {
+        use wicket_net::public_ip;
         for addr in [
             "127.0.0.1",
             "10.1.2.3",

@@ -111,7 +111,9 @@ def verify(prefix):
                     "dependencies": {"wicket-test": f"http://127.0.0.1:{port}/fixture.tgz"},
                 }))
                 (project / ".npmrc").write_text("audit=false\nfund=false\nupdate-notifier=false\n")
-                run("--network", "--", "npm", "install")
+                # General network access does not include this machine's own
+                # ports, so the fixture's port is named.
+                run("--network", "--connect-local", str(port), "--", "npm", "install")
             finally:
                 server.shutdown()
                 thread.join()

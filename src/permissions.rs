@@ -1,7 +1,19 @@
 //! Named grants come only from the account's policy directory. An optional
 //! OpenSSH trust anchor authenticates the same bounded bytes that we parse.
-mod relays;
-pub use relays::Relays;
+//!
+//! A profile has three parts, told apart by who may set them:
+//!
+//! * [`Grants`]: what a run may reach. A project may ask for any of it in
+//!   `.wicket.toml`, and a request can hold nothing else.
+//! * [`Machine`]: how this machine's network is laid out and whom it trusts.
+//! * [`Identities`]: what the launcher holds, where it comes from, and what
+//!   it does with it for the command.
+//!
+//! The last two are the account's alone. In a profile file all three sit at
+//! the top level. The split is in the types: a project file that carries one
+//! of the account's keys does not parse, so no list of checks has to
+//! remember each key.
+pub(crate) mod protocols;
 
 use crate::config;
 use anyhow::{Context, Result, ensure};
@@ -14,6 +26,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+pub use wicket_keyring::Program;
+use wicket_net::hostname;
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,16 +35,277 @@ pub struct Trust {
     pub principal: String,
 }
 
+/// What a run may reach. Nothing here names a credential's source, a program
+/// to run, or how the network is laid out.
 #[derive(Clone, Default, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Profile {
+pub struct Grants {
+    // Omit the default to preserve digests of existing project requests.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gradle_in_process: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gradle_test_workers: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub private_ipc: bool,
     pub listen_local: BTreeSet<u16>,
     pub listen_ephemeral: bool,
     pub connect_ephemeral: bool,
     pub connect_local: BTreeSet<u16>,
     pub connect_unix: BTreeSet<PathBuf>,
+    // Plain relays: a name to `host:port`.
     pub services: BTreeMap<String, String>,
+    // Services the account's profile defines, asked for by name. The
+    // definition, with its credential, is never the project's to write.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub use_services: BTreeSet<String>,
+    // Outbound HTTP(S) to these hosts through the launcher's filtering proxy.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub allow_domains: BTreeSet<String>,
+    // Hosts reached the same way, limited to GET, HEAD and OPTIONS. The
+    // proxy terminates their TLS to see the method.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub read_only_domains: BTreeSet<String>,
+    // Credentials the command sees only as stand-ins, each with the hosts
+    // that receive its real value. The value itself is the account's.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub credentials: BTreeMap<String, Credential>,
+}
+
+/// How this machine's network differs from the open internet. The same keys
+/// under `[network]` in the account's settings apply to every run.
+#[derive(Clone, Default, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Machine {
+    // A host name pinned to an address, such as a port forwarded to an
+    // internal service.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub resolve: BTreeMap<String, String>,
+    // Names that may resolve into private address space.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub internal_domains: BTreeSet<String>,
+    // Further certificate authorities.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub ca_files: BTreeSet<PathBuf>,
+    // The organisation's HTTP forward proxy, and the name of the credential
+    // that holds `user:password` for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_proxy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_proxy_auth_env: Option<String>,
+    // Hosts the launcher identifies itself to with a certificate. The key
+    // never enters the sandbox.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub client_certs: BTreeMap<String, ClientCertFiles>,
+    // Hosts reached through a program the launcher starts, such as
+    // `kubectl port-forward`. `{port}` in an argument is the loopback port
+    // the program is to listen on.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tunnels: BTreeMap<String, Vec<String>>,
+}
+
+/// What the launcher holds for the command and what it does with it.
+#[derive(Clone, Default, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Identities {
+    // Where named credentials come from, when not from the launcher's own
+    // environment: a program that prints the value.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, Program>,
+    // An AWS identity that signs requests to the listed hosts. The command
+    // signs with a stand-in key pair.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aws: Option<AwsSigning>,
+    // Hosts that issue tokens while the run lasts. The launcher keeps each
+    // token and gives the command a stand-in.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tokens: BTreeMap<String, TokenIssuer>,
+    // Hosts limited to listed requests, as `METHODS /path/pattern` rules.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub rules: BTreeMap<String, HostRules>,
+    // Services the launcher signs in to: `[services.NAME]` with a `kind`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub service_definitions: BTreeMap<String, ServiceDefinition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub npm_registry: Option<Registry>,
+}
+
+/// One profile, as an account file holds it.
+#[derive(Clone, Default, Debug, Serialize)]
+pub struct Profile {
+    #[serde(flatten)]
+    pub grants: Grants,
+    #[serde(flatten)]
+    pub machine: Machine,
+    #[serde(flatten)]
+    pub identities: Identities,
+}
+
+// The field names serde knows for a struct.
+fn fields<'de, T: Deserialize<'de>>() -> &'static [&'static str] {
+    use serde::de::{Error, Visitor, value};
+    struct Capture<'a>(&'a mut &'static [&'static str]);
+    impl<'de> serde::Deserializer<'de> for Capture<'_> {
+        type Error = value::Error;
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, value::Error> {
+            Err(value::Error::custom("only the field names are wanted"))
+        }
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, value::Error> {
+            *self.0 = fields;
+            Err(value::Error::custom("only the field names are wanted"))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes
+            byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map
+            enum identifier ignored_any
+        }
+    }
+    let mut found: &'static [&'static str] = &[];
+    let _ = T::deserialize(Capture(&mut found));
+    found
+}
+
+impl<'de> Deserialize<'de> for Profile {
+    // One flat file, three parts. Each key goes to the part that knows it,
+    // and a key none of them knows is refused by the last.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut file = toml::Table::deserialize(deserializer)?;
+        // `[services]` holds both kinds. An address is a grant. A table is
+        // a definition, which may carry a credential.
+        let (mut plain, mut defined) = (toml::Table::new(), toml::Table::new());
+        match file.remove("services") {
+            Some(toml::Value::Table(services)) => {
+                for (name, value) in services {
+                    match value.is_str() {
+                        true => plain.insert(name, value),
+                        false => defined.insert(name, value),
+                    };
+                }
+            }
+            Some(_) => return Err(D::Error::custom("services is a table")),
+            None => {}
+        }
+        if file.contains_key("service_definitions") {
+            return Err(D::Error::custom(
+                "define a service as [services.NAME] with a kind",
+            ));
+        }
+        let mut take = |names: &[&str]| {
+            let mut part = toml::Table::new();
+            for name in names {
+                if let Some(value) = file.remove(*name) {
+                    part.insert((*name).to_owned(), value);
+                }
+            }
+            part
+        };
+        let mut grants = take(fields::<Grants>());
+        let machine = take(fields::<Machine>());
+        if !plain.is_empty() {
+            grants.insert("services".into(), plain.into());
+        }
+        if !defined.is_empty() {
+            file.insert("service_definitions".into(), defined.into());
+        }
+        Ok(Self {
+            grants: grants.try_into().map_err(D::Error::custom)?,
+            machine: machine.try_into().map_err(D::Error::custom)?,
+            identities: file.try_into().map_err(D::Error::custom)?,
+        })
+    }
+}
+
+/// A service the launcher speaks a protocol to on the command's behalf.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ServiceDefinition {
+    pub kind: String,
+    pub to: String,
+    // Whatever else the protocol takes, such as a user and the name of the
+    // credential that is its password. The protocol checks these itself.
+    #[serde(flatten)]
+    pub settings: toml::Table,
+}
+
+fn target(name: &str, to: &str) -> Result<wicket_service::Target> {
+    let (host, port) = authority(to)?;
+    Ok(wicket_service::Target {
+        name: name.to_owned(),
+        host: host.trim_matches(['[', ']']).to_owned(),
+        port,
+    })
+}
+
+/// One service of a run, ready to start.
+pub struct Service {
+    pub name: String,
+    pub kind: String,
+    pub target: wicket_service::Target,
+    pub settings: toml::Table,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AwsSigning {
+    pub hosts: BTreeSet<String>,
+    // A program that prints the keys in the `credential_process` format.
+    // Without it they are AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and, if
+    // set, AWS_SESSION_TOKEN outside the sandbox.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+}
+
+impl AwsSigning {
+    pub fn program(&self) -> Option<Program> {
+        self.command.clone().map(|command| Program {
+            command,
+            ttl_seconds: None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TokenIssuer {
+    // Hosts that accept the tokens, besides the issuer itself.
+    pub hosts: BTreeSet<String>,
+    // Paths that answer with tokens. Empty: any path.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    // Fields that hold a token. Empty: access_token and refresh_token.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+}
+
+impl TokenIssuer {
+    pub fn tokens(&self) -> wicket_egress::Tokens {
+        wicket_egress::Tokens {
+            hosts: self.hosts.clone(),
+            paths: self.paths.clone(),
+            fields: self.fields.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientCertFiles {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostRules {
+    pub allow: Vec<String>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Credential {
+    pub hosts: BTreeSet<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -42,17 +317,6 @@ pub struct Registry {
 }
 pub fn identifier(s: &str) -> bool {
     !s.is_empty() && s.len() <= 48 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-fn hostname(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 253
-        && s.split('.').all(|p| {
-            !p.is_empty()
-                && p.len() <= 63
-                && !p.starts_with('-')
-                && !p.ends_with('-')
-                && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
 }
 fn authority(s: &str) -> Result<(&str, u16)> {
     let (host, port) = s.rsplit_once(':').context("service requires host:port")?;
@@ -68,10 +332,50 @@ fn authority(s: &str) -> Result<(&str, u16)> {
     ensure!(port > 0, "expected a nonzero TCP port");
     Ok((host, port))
 }
-impl Profile {
+
+impl Grants {
+    pub fn egress(&self) -> bool {
+        !self.allow_domains.is_empty() || !self.read_only_domains.is_empty()
+    }
+
+    pub fn ipc_subdirectory(&self) -> Option<&'static str> {
+        if self.private_ipc {
+            Some("ipc")
+        } else if self.gradle_test_workers {
+            Some("gradle-ipc")
+        } else {
+            None
+        }
+    }
+
+    /// What can be checked without the account's side.
     pub fn validate(&self) -> Result<()> {
         ensure!(
+            !self.gradle_test_workers || self.gradle_in_process,
+            "gradle_test_workers requires gradle_in_process"
+        );
+        if self.gradle_in_process {
+            ensure!(
+                !self.private_ipc
+                    && self.listen_local.is_empty()
+                    && !self.listen_ephemeral
+                    && !self.connect_ephemeral
+                    && self.connect_local.is_empty()
+                    && self.connect_unix.is_empty()
+                    && self.services.is_empty()
+                    && self.use_services.is_empty()
+                    && !self.egress()
+                    && self.credentials.is_empty(),
+                "gradle_in_process requires a dedicated profile without network endpoints"
+            );
+        }
+        ensure!(
             self.services.len()
+                + self.use_services.len()
+                + self.allow_domains.len()
+                + self.read_only_domains.len()
+                + self.credentials.len()
+                + usize::from(self.private_ipc)
                 + usize::from(self.listen_ephemeral)
                 + self.listen_local.len()
                 + self.connect_local.len()
@@ -93,20 +397,371 @@ impl Profile {
                 "use canonical absolute socket paths"
             );
         }
-        for (name, dest) in &self.services {
+        for entry in self.allow_domains.iter().chain(&self.read_only_domains) {
+            ensure!(
+                wicket_egress::valid_entry(entry),
+                "invalid egress host {entry:?}; name a host such as \"example.com\" or \"*.example.com\", optionally with :port"
+            );
+        }
+        for (name, credential) in &self.credentials {
+            config::env_name(name)?;
+            ensure!(
+                !credential.hosts.is_empty(),
+                "credential {name} needs hosts"
+            );
+        }
+        for (name, to) in &self.services {
             ensure!(
                 identifier(name) && *name == name.to_ascii_lowercase(),
                 "invalid service name"
             );
-            authority(dest)?;
+            target(name, to).with_context(|| format!("service {name}"))?;
         }
-        if let Some(r) = &self.npm_registry {
+        for name in &self.use_services {
             ensure!(
-                self.services.is_empty()
-                    && !self.listen_ephemeral
-                    && self.listen_local.is_empty()
-                    && self.connect_local.is_empty()
-                    && self.connect_unix.is_empty(),
+                identifier(name) && *name == name.to_ascii_lowercase(),
+                "invalid service name"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Machine {
+    /// How these settings read to the network layer. The proxy login is not
+    /// part of them: the launcher holds it.
+    pub fn settings(&self) -> wicket_net::Settings {
+        wicket_net::Settings {
+            resolve: self.resolve.clone(),
+            internal_domains: self.internal_domains.clone(),
+            ca_files: self.ca_files.clone(),
+            upstream_proxy: self.upstream_proxy.clone(),
+            client_certs: self
+                .client_certs
+                .iter()
+                .map(|(host, files)| {
+                    let files = wicket_net::ClientCert {
+                        cert: files.cert.clone(),
+                        key: files.key.clone(),
+                    };
+                    (host.clone(), files)
+                })
+                .collect(),
+            tunnels: self.tunnels.clone(),
+        }
+    }
+
+    /// `other` laid over these settings: its entries are added, and where
+    /// both name the same thing, `other` decides.
+    pub fn overlaid(&self, other: &Machine) -> Machine {
+        let mut merged = self.clone();
+        merged.resolve.extend(other.resolve.clone());
+        merged
+            .internal_domains
+            .extend(other.internal_domains.clone());
+        merged.ca_files.extend(other.ca_files.clone());
+        merged.client_certs.extend(other.client_certs.clone());
+        merged.tunnels.extend(other.tunnels.clone());
+        if other.upstream_proxy.is_some() {
+            merged.upstream_proxy = other.upstream_proxy.clone();
+            merged.upstream_proxy_auth_env = other.upstream_proxy_auth_env.clone();
+        }
+        merged
+    }
+
+    /// Files that decide whom the launcher trusts and how it identifies
+    /// itself. A sandboxed command must not be able to rewrite them.
+    pub fn trust_files(&self) -> impl Iterator<Item = &PathBuf> {
+        self.ca_files.iter().chain(
+            self.client_certs
+                .values()
+                .flat_map(|files| [&files.cert, &files.key]),
+        )
+    }
+
+    /// Programs the launcher starts for these settings.
+    pub fn programs(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.tunnels
+            .values()
+            .filter_map(|command| command.first().map(PathBuf::from))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.settings().validate()?;
+        for file in self.trust_files() {
+            config::literal(file)?;
+        }
+        if let Some(name) = &self.upstream_proxy_auth_env {
+            ensure!(
+                identifier(name) && self.upstream_proxy.is_some(),
+                "upstream_proxy_auth_env names a variable and needs upstream_proxy"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Profile {
+    /// A profile that is only what a project asked for and the account
+    /// approved, with nothing of the account's own.
+    pub fn of(grants: Grants) -> Self {
+        Self {
+            grants,
+            ..Self::default()
+        }
+    }
+
+    // Whether the proxy lets the run reach `host` at all.
+    fn reaches(&self, host: &str) -> bool {
+        self.grants.allow_domains.contains(host)
+            || self.grants.read_only_domains.contains(host)
+            || self.identities.rules.contains_key(host)
+    }
+
+    pub fn egress(&self) -> bool {
+        self.grants.egress() || !self.identities.rules.is_empty()
+    }
+
+    /// Programs the launcher runs because this profile says so: tunnels, and
+    /// whatever prints a credential. None of them may be a file a sandboxed
+    /// command can rewrite.
+    pub fn programs(&self) -> Vec<PathBuf> {
+        let printing = self
+            .identities
+            .secrets
+            .values()
+            .map(|program| &program.command)
+            .chain(
+                self.identities
+                    .aws
+                    .iter()
+                    .filter_map(|aws| aws.command.as_ref()),
+            )
+            .filter_map(|command| command.first().map(PathBuf::from));
+        self.machine.programs().chain(printing).collect()
+    }
+
+    /// Every service of the run: plain relays and the ones that sign in.
+    pub fn services(&self) -> Result<Vec<Service>> {
+        let plain = self.grants.services.iter().map(|(name, to)| {
+            Ok(Service {
+                name: name.clone(),
+                kind: "tcp".into(),
+                target: target(name, to)?,
+                settings: toml::Table::new(),
+            })
+        });
+        let defined = self
+            .identities
+            .service_definitions
+            .iter()
+            .map(|(name, definition)| {
+                Ok(Service {
+                    name: name.clone(),
+                    kind: definition.kind.clone(),
+                    target: target(name, &definition.to)?,
+                    settings: definition.settings.clone(),
+                })
+            });
+        plain.chain(defined).collect()
+    }
+
+    /// The most a project may be given under this profile without anyone
+    /// approving it again: its grants, the hosts its rules open, and its
+    /// services by name.
+    pub fn ceiling(&self) -> Grants {
+        let mut grants = self.grants.clone();
+        grants
+            .allow_domains
+            .extend(self.identities.rules.keys().cloned());
+        grants.use_services = self
+            .identities
+            .service_definitions
+            .keys()
+            .cloned()
+            .collect();
+        grants
+    }
+
+    /// This profile cut down to what a project asks for. The account's side
+    /// stays as it is, for what remains: its network, its sources, and its
+    /// rules, signatures, tokens and certificates for the hosts the request
+    /// still reaches. Nothing the request did not name comes along.
+    pub fn narrowed(&self, request: &Grants) -> Self {
+        let kept = |host: &String| {
+            request.allow_domains.contains(host) || request.read_only_domains.contains(host)
+        };
+        let filtered = |hosts: &BTreeSet<String>| -> BTreeSet<String> {
+            hosts.iter().filter(|host| kept(host)).cloned().collect()
+        };
+        let service_definitions: BTreeMap<String, ServiceDefinition> = self
+            .identities
+            .service_definitions
+            .iter()
+            .filter(|(name, _)| request.use_services.contains(*name))
+            .map(|(name, definition)| (name.clone(), definition.clone()))
+            .collect();
+        let served: BTreeSet<String> = service_definitions
+            .iter()
+            .map(|(name, definition)| (name.as_str(), definition.to.as_str()))
+            .chain(
+                request
+                    .services
+                    .iter()
+                    .map(|(name, to)| (name.as_str(), to.as_str())),
+            )
+            .filter_map(|(name, to)| Some(target(name, to).ok()?.host))
+            .collect();
+        let identities = Identities {
+            secrets: self.identities.secrets.clone(),
+            aws: self.identities.aws.as_ref().and_then(|aws| {
+                let hosts = filtered(&aws.hosts);
+                (!hosts.is_empty()).then(|| AwsSigning {
+                    hosts,
+                    command: aws.command.clone(),
+                })
+            }),
+            tokens: self
+                .identities
+                .tokens
+                .iter()
+                .filter(|(issuer, _)| kept(issuer))
+                .map(|(issuer, tokens)| {
+                    let tokens = TokenIssuer {
+                        hosts: filtered(&tokens.hosts),
+                        ..tokens.clone()
+                    };
+                    (issuer.clone(), tokens)
+                })
+                .collect(),
+            rules: self
+                .identities
+                .rules
+                .iter()
+                .filter(|(host, _)| kept(host))
+                .map(|(host, rules)| (host.clone(), rules.clone()))
+                .collect(),
+            service_definitions,
+            npm_registry: None,
+        };
+        let mut machine = self.machine.clone();
+        machine
+            .client_certs
+            .retain(|host, _| kept(host) || served.contains(host));
+        Self {
+            grants: request.clone(),
+            machine,
+            identities,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.grants.validate()?;
+        self.machine.validate()?;
+        let identities = &self.identities;
+        ensure!(
+            self.grants.use_services.is_empty() || !identities.service_definitions.is_empty(),
+            "use_services names services of an account profile, and this one defines none"
+        );
+        for name in &self.grants.use_services {
+            ensure!(
+                identities.service_definitions.contains_key(name),
+                "use_services names {name:?}, which this profile does not define"
+            );
+        }
+        if self.grants.gradle_in_process {
+            ensure!(
+                identities.service_definitions.is_empty()
+                    && identities.rules.is_empty()
+                    && identities.aws.is_none()
+                    && identities.tokens.is_empty()
+                    && identities.npm_registry.is_none(),
+                "gradle_in_process requires a dedicated profile without network endpoints"
+            );
+        }
+        ensure!(
+            self.grants.services.len()
+                + identities.service_definitions.len()
+                + identities.rules.len()
+                + identities.tokens.len()
+                <= 128,
+            "too many endpoints"
+        );
+        for (name, program) in &identities.secrets {
+            ensure!(identifier(name), "invalid secret name {name:?}");
+            program
+                .validate()
+                .with_context(|| format!("secret {name}"))?;
+        }
+        for (host, rules) in &identities.rules {
+            ensure!(
+                wicket_egress::valid_entry(host)
+                    && !rules.allow.is_empty()
+                    && rules.allow.len() <= 64
+                    && rules
+                        .allow
+                        .iter()
+                        .all(|rule| wicket_egress::valid_request_rule(rule)),
+                "rules for {host:?} need a host name and entries such as \"GET /**\" or \"POST /api/*/items\""
+            );
+        }
+        for (name, credential) in &self.grants.credentials {
+            ensure!(
+                credential.hosts.iter().all(|host| self.reaches(host)),
+                "credential {name} needs hosts, each listed in allow_domains, read_only_domains or rules"
+            );
+        }
+        if let Some(aws) = &identities.aws {
+            ensure!(
+                !aws.hosts.is_empty() && aws.hosts.iter().all(|host| self.reaches(host)),
+                "aws needs hosts, each listed in allow_domains, read_only_domains or rules"
+            );
+            if let Some(program) = aws.program() {
+                program.validate().context("aws command")?;
+            }
+        }
+        for (issuer, tokens) in &identities.tokens {
+            ensure!(
+                self.reaches(issuer)
+                    && tokens.hosts.iter().all(|host| self.reaches(host))
+                    && wicket_egress::valid_tokens(issuer, &tokens.tokens()),
+                "tokens for {issuer:?} need the issuer and its hosts listed in allow_domains, read_only_domains or rules, paths such as \"/oauth/token\" and plain field names"
+            );
+        }
+        let services = self.services()?;
+        for service in &services {
+            ensure!(
+                identifier(&service.name) && service.name == service.name.to_ascii_lowercase(),
+                "invalid service name"
+            );
+            ensure!(
+                !(self.grants.services.contains_key(&service.name)
+                    && identities.service_definitions.contains_key(&service.name)),
+                "service {} is given twice",
+                service.name
+            );
+            protocols::find(&service.kind)
+                .and_then(|protocol| protocol.validate(&service.target, &service.settings))
+                .with_context(|| format!("service {}", service.name))?;
+        }
+        for host in self.machine.client_certs.keys() {
+            ensure!(
+                self.reaches(host) || services.iter().any(|service| &service.target.host == host),
+                "client_certs names {host:?}, which must also be an allowed host or a service's destination"
+            );
+        }
+        if let Some(r) = &identities.npm_registry {
+            ensure!(
+                !self.grants.private_ipc
+                    && services.is_empty()
+                    && !self.egress()
+                    && self.grants.credentials.is_empty()
+                    && identities.aws.is_none()
+                    && identities.tokens.is_empty()
+                    && !self.grants.listen_ephemeral
+                    && self.grants.listen_local.is_empty()
+                    && self.grants.connect_local.is_empty()
+                    && self.grants.connect_unix.is_empty(),
                 "registry profile cannot grant runtime endpoints"
             );
             let url = r
@@ -153,11 +808,14 @@ pub struct Loaded {
     pub name: String,
     pub digest: String,
     pub signer: Option<String>,
+    // Resolved inputs that authorize this profile.
+    pub files: Vec<PathBuf>,
     pub profile: Profile,
 }
 
-fn bytes(path: &Path) -> Result<Vec<u8>> {
-    let path = config::literal(path)?;
+fn bytes(path: &Path, files: &mut Vec<PathBuf>) -> Result<Vec<u8>> {
+    let path = config::trusted(path)?;
+    files.push(path.clone());
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
@@ -177,7 +835,8 @@ pub fn load(home: &Path, name: &str, trust: Option<&Trust>) -> Result<Loaded> {
     ensure!(identifier(name), "invalid policy name");
     let dir = config::personal_dir(home);
     let file = dir.join("policies").join(format!("{name}.toml"));
-    let data = bytes(&file)?;
+    let mut files = Vec::new();
+    let data = bytes(&file, &mut files)?;
     if let Some(t) = trust {
         ensure!(
             !t.principal.is_empty()
@@ -186,9 +845,9 @@ pub fn load(home: &Path, name: &str, trust: Option<&Trust>) -> Result<Loaded> {
             "invalid signer identity"
         );
         let mut signed = tempfile::NamedTempFile::new()?;
-        signed.write_all(&bytes(&file.with_extension("toml.sig"))?)?;
+        signed.write_all(&bytes(&file.with_extension("toml.sig"), &mut files)?)?;
         let mut keys = tempfile::NamedTempFile::new()?;
-        keys.write_all(&bytes(&dir.join("allowed_signers"))?)?;
+        keys.write_all(&bytes(&dir.join("allowed_signers"), &mut files)?)?;
         let mut message = tempfile::tempfile()?;
         message.write_all(&data)?;
         std::io::Seek::rewind(&mut message)?;
@@ -218,6 +877,7 @@ pub fn load(home: &Path, name: &str, trust: Option<&Trust>) -> Result<Loaded> {
         name: name.into(),
         digest: crate::hex::encode(ring::digest::digest(&ring::digest::SHA256, &data)),
         signer: trust.map(|t| t.principal.clone()),
+        files,
         profile,
     })
 }
@@ -225,6 +885,10 @@ pub fn load(home: &Path, name: &str, trust: Option<&Trust>) -> Result<Loaded> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn profile(text: &str) -> Profile {
+        toml::from_str(text).unwrap()
+    }
 
     #[test]
     fn service_destinations_require_one_host_and_a_nonzero_tcp_port() {
@@ -248,14 +912,72 @@ mod tests {
     }
 
     #[test]
+    fn a_service_is_an_address_or_a_definition_with_a_kind() {
+        let parse = |text: &str| toml::from_str::<Profile>(text).map(|p| p.validate());
+        let plain = profile("[services]\ndb = \"db.corp:5432\"");
+        assert_eq!(plain.grants.services["db"], "db.corp:5432");
+        assert!(plain.identities.service_definitions.is_empty());
+        plain.validate().unwrap();
+        // The address form serializes as before, so request digests stand.
+        assert_eq!(
+            serde_json::to_value(&plain.grants).unwrap()["services"]["db"],
+            "db.corp:5432"
+        );
+        // A table is a definition, and one `[services]` table may hold both.
+        let both = profile(
+            "[services]\napi = \"api.corp:8080\"\n[services.db]\nkind = \"tcp\"\nto = \"db.corp:5432\"",
+        );
+        both.validate().unwrap();
+        assert_eq!(both.grants.services.len(), 1);
+        assert_eq!(both.identities.service_definitions["db"].kind, "tcp");
+        let kinds: Vec<(String, String)> = both
+            .services()
+            .unwrap()
+            .into_iter()
+            .map(|service| (service.name, service.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            [("api".into(), "tcp".into()), ("db".into(), "tcp".into())]
+        );
+        for (text, expected) in [
+            (
+                "[services.db]\nkind = \"mysql\"\nto = \"db.corp:3306\"",
+                "unknown service kind",
+            ),
+            (
+                "[services.db]\nkind = \"tcp\"\nto = \"db.corp\"",
+                "host:port",
+            ),
+            ("[services]\ndb = \"db.corp\"", "host:port"),
+        ] {
+            let error = parse(text).unwrap().err().unwrap();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+        // A plain relay has nothing to configure, so an extra key is a mistake.
+        let extra = parse("[services.db]\nkind = \"tcp\"\nto = \"db.corp:1\"\nuser = \"app\"");
+        let error = extra.unwrap().err().unwrap();
+        assert!(
+            format!("{error:#}").contains("takes no settings"),
+            "{error:#}"
+        );
+        assert!(toml::from_str::<Profile>("services = 5").is_err());
+        assert!(
+            toml::from_str::<Profile>("[service_definitions.db]\nkind = \"tcp\"\nto = \"a.b:1\"")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn counts_all_runtime_endpoints_against_one_limit() {
-        let mut profile = Profile {
-            listen_local: (1..=127).collect(),
-            ..Profile::default()
-        };
-        profile.services.insert("db".into(), "db.corp:5432".into());
+        let mut profile = Profile::default();
+        profile.grants.listen_local = (1..=127).collect();
+        profile
+            .grants
+            .services
+            .insert("db".into(), "db.corp:5432".into());
         profile.validate().unwrap();
-        profile.connect_local.insert(5432);
+        profile.grants.connect_local.insert(5432);
         assert!(profile.validate().is_err());
     }
 
@@ -267,9 +989,10 @@ mod tests {
             ca_file: None,
             token_env: Some("NPM_TOKEN".into()),
         };
-        let profile = |r| Profile {
-            npm_registry: Some(r),
-            ..Profile::default()
+        let profile = |r| {
+            let mut profile = Profile::default();
+            profile.identities.npm_registry = Some(r);
+            profile
         };
         profile(registry.clone()).validate().unwrap();
         for url in [
@@ -294,7 +1017,197 @@ mod tests {
             assert!(profile(r).validate().is_err(), "{scope}");
         }
         let mut mixed = profile(registry);
-        mixed.connect_local.insert(443);
+        mixed.grants.private_ipc = true;
         assert!(mixed.validate().is_err());
+        mixed.grants.private_ipc = false;
+        mixed.grants.connect_local.insert(443);
+        assert!(mixed.validate().is_err());
+    }
+
+    // A profile that uses every key an account may write.
+    const FULL: &str = r#"
+allow_domains = ["api.corp.example", "login.corp.example", "*.amazonaws.com"]
+read_only_domains = ["registry.corp.example"]
+connect_local = [5432]
+internal_domains = ["*.corp.example"]
+ca_files = ["/Library/Company/pki/ca.pem"]
+upstream_proxy = "proxy.corp.example:3128"
+upstream_proxy_auth_env = "CORP_PROXY_AUTH"
+
+[resolve]
+"db.corp.example" = "127.0.0.1:15432"
+[tunnels]
+"warehouse.corp.example" = ["/usr/local/bin/kubectl", "port-forward", "svc/warehouse", "{port}:5432"]
+[client_certs."api.corp.example"]
+cert = "/Library/Company/pki/laptop.pem"
+key = "/Library/Company/pki/laptop.key"
+
+[credentials.API_TOKEN]
+hosts = ["api.corp.example"]
+[secrets.API_TOKEN]
+command = ["/usr/local/bin/vault", "kv", "get", "-field=token", "secret/app"]
+ttl_seconds = 600
+[aws]
+hosts = ["*.amazonaws.com"]
+[tokens."login.corp.example"]
+hosts = ["api.corp.example"]
+paths = ["/oauth/token"]
+[rules."git.corp.example"]
+allow = ["GET /**"]
+
+[services]
+metrics = "metrics.corp.example:9090"
+[services.db]
+kind = "tcp"
+to = "db.corp.example:5432"
+"#;
+
+    #[test]
+    fn one_file_is_three_parts_and_a_key_nobody_knows_is_refused() {
+        let full = profile(FULL);
+        full.validate().unwrap();
+        // What a project could have asked for.
+        assert_eq!(full.grants.allow_domains.len(), 3);
+        assert_eq!(full.grants.connect_local, [5432].into());
+        assert!(full.grants.credentials.contains_key("API_TOKEN"));
+        assert_eq!(full.grants.services["metrics"], "metrics.corp.example:9090");
+        // How the machine's network is laid out.
+        assert_eq!(full.machine.resolve.len(), 1);
+        assert!(full.machine.tunnels.contains_key("warehouse.corp.example"));
+        assert_eq!(
+            full.machine.upstream_proxy_auth_env.as_deref(),
+            Some("CORP_PROXY_AUTH")
+        );
+        // What the launcher holds and does.
+        assert_eq!(full.identities.secrets["API_TOKEN"].ttl_seconds, Some(600));
+        assert!(full.identities.aws.is_some() && full.identities.tokens.len() == 1);
+        assert!(full.identities.rules.contains_key("git.corp.example"));
+        assert!(full.identities.service_definitions.contains_key("db"));
+        for unknown in [
+            "allow_domain = [\"a.example.com\"]",
+            "[network]\nresolve = {}",
+            "tls = true",
+        ] {
+            assert!(toml::from_str::<Profile>(unknown).is_err(), "{unknown}");
+        }
+        // The explanation of a profile shows every part once.
+        let shown = serde_json::to_value(&full).unwrap();
+        assert_eq!(shown["services"]["metrics"], "metrics.corp.example:9090");
+        assert_eq!(shown["service_definitions"]["db"]["kind"], "tcp");
+        assert_eq!(shown["upstream_proxy"], "proxy.corp.example:3128");
+    }
+
+    #[test]
+    fn a_project_request_can_hold_grants_and_nothing_of_the_accounts() {
+        let request = |text: &str| toml::from_str::<Grants>(text);
+        let asked = request(
+            "allow_domains = [\"api.corp.example\"]\nuse_services = [\"db\"]\n\
+             [services]\nmetrics = \"metrics.corp.example:9090\"\n\
+             [credentials.API_TOKEN]\nhosts = [\"api.corp.example\"]",
+        )
+        .unwrap();
+        asked.validate().unwrap();
+        // Each of these is the account's to write. In a project file it is
+        // not a rejected value but an unknown key, or the wrong shape.
+        for account_only in [
+            "ca_files = [\"/tmp/evil.pem\"]",
+            "upstream_proxy = \"evil.example.net:3128\"",
+            "[resolve]\n\"api.corp.example\" = \"203.0.113.9\"",
+            "internal_domains = [\"*.example.net\"]",
+            "[tunnels]\n\"db.corp.example\" = [\"/bin/sh\", \"-c\", \"{port}\"]",
+            "[client_certs.\"api.corp.example\"]\ncert = \"/a\"\nkey = \"/b\"",
+            "[secrets.API_TOKEN]\ncommand = [\"/bin/sh\", \"-c\", \"id\"]",
+            "[aws]\nhosts = [\"evil.example.net\"]",
+            "[tokens.\"login.corp.example\"]\nhosts = [\"evil.example.net\"]",
+            "[rules.\"api.corp.example\"]\nallow = [\"POST /**\"]",
+            "[npm_registry]\nbase_url = \"https://evil.example.net\"\nscopes = [\"*\"]",
+            // A service that signs in carries a credential's name and where
+            // it is shown, so a project cannot define one.
+            "[services.db]\nkind = \"postgres\"\nto = \"evil.example.net:5432\"\nuser = \"app\"\npassword_env = \"AWS_SECRET_ACCESS_KEY\"\ntls = \"disable\"",
+            "[services.db]\nkind = \"tcp\"\nto = \"db.corp.example:5432\"",
+        ] {
+            assert!(request(account_only).is_err(), "{account_only}");
+        }
+    }
+
+    #[test]
+    fn narrowing_keeps_the_accounts_side_only_for_what_the_request_still_reaches() {
+        let full = profile(FULL);
+        // The ceiling: what a project may have without a new approval.
+        let ceiling = full.ceiling();
+        assert!(ceiling.allow_domains.contains("git.corp.example"));
+        assert_eq!(ceiling.use_services, ["db".to_owned()].into());
+
+        let asked: Grants = toml::from_str(
+            "allow_domains = [\"api.corp.example\", \"git.corp.example\"]\nuse_services = [\"db\"]\n\
+             [credentials.API_TOKEN]\nhosts = [\"api.corp.example\"]",
+        )
+        .unwrap();
+        let narrowed = full.narrowed(&asked);
+        narrowed.validate().unwrap();
+        // The request's grants, and no others.
+        assert_eq!(narrowed.grants.allow_domains.len(), 2);
+        assert!(narrowed.grants.connect_local.is_empty() && narrowed.grants.services.is_empty());
+        // The account's rules still bind a host the request reaches.
+        assert!(narrowed.identities.rules.contains_key("git.corp.example"));
+        // What the request did not ask to reach is gone with all that hung on it.
+        assert!(narrowed.identities.aws.is_none());
+        assert!(narrowed.identities.tokens.is_empty());
+        assert!(narrowed.identities.npm_registry.is_none());
+        // The named service keeps the account's definition, credential and all.
+        assert_eq!(
+            narrowed.identities.service_definitions["db"].to,
+            "db.corp.example:5432"
+        );
+        // The machine's network and the sources stay the account's.
+        assert_eq!(narrowed.machine.upstream_proxy, full.machine.upstream_proxy);
+        assert_eq!(narrowed.machine.ca_files, full.machine.ca_files);
+        assert_eq!(narrowed.machine.client_certs.len(), 1);
+        assert!(narrowed.identities.secrets.contains_key("API_TOKEN"));
+
+        // Asking for nothing but one local port leaves no way out at all.
+        let little: Grants = toml::from_str("connect_local = [5432]").unwrap();
+        let narrowed = full.narrowed(&little);
+        narrowed.validate().unwrap();
+        assert!(!narrowed.egress() && narrowed.services().unwrap().is_empty());
+        assert!(narrowed.machine.client_certs.is_empty());
+    }
+
+    #[test]
+    fn the_accounts_network_is_the_base_and_a_profile_adds_to_it() {
+        let account: Machine = toml::from_str(
+            "ca_files = [\"/Library/Company/pki/ca.pem\"]\nupstream_proxy = \"proxy.corp.example:3128\"\n\
+             upstream_proxy_auth_env = \"CORP_PROXY_AUTH\"\n[resolve]\n\"a.corp.example\" = \"10.0.0.1\"",
+        )
+        .unwrap();
+        account.validate().unwrap();
+        let profile: Machine = toml::from_str(
+            "ca_files = [\"/Library/Team/pki/ca.pem\"]\n[resolve]\n\"a.corp.example\" = \"10.0.0.2\"\n\"b.corp.example\" = \"10.0.0.3\"",
+        )
+        .unwrap();
+        let merged = account.overlaid(&profile);
+        assert_eq!(merged.ca_files.len(), 2);
+        assert_eq!(merged.resolve["a.corp.example"], "10.0.0.2");
+        assert_eq!(merged.resolve.len(), 2);
+        assert_eq!(
+            merged.upstream_proxy.as_deref(),
+            Some("proxy.corp.example:3128")
+        );
+        assert_eq!(
+            merged.upstream_proxy_auth_env.as_deref(),
+            Some("CORP_PROXY_AUTH")
+        );
+        // A profile that names another proxy brings its own login, or none.
+        let other: Machine = toml::from_str("upstream_proxy = \"other.example.net:8080\"").unwrap();
+        let merged = account.overlaid(&other);
+        assert_eq!(
+            merged.upstream_proxy.as_deref(),
+            Some("other.example.net:8080")
+        );
+        assert!(merged.upstream_proxy_auth_env.is_none());
+        assert!(Machine::default().settings().is_default() && !account.settings().is_default());
+        let login_only: Machine =
+            toml::from_str("upstream_proxy_auth_env = \"CORP_PROXY_AUTH\"").unwrap();
+        assert!(login_only.validate().is_err());
     }
 }

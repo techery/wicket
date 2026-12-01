@@ -1,0 +1,31 @@
+[package]
+name = "wicket-egress"
+description = "A per-run proxy that limits a sandboxed command's outbound connections to named hosts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# WebSocket and other HTTP upgrades on hosts whose TLS the proxy opens.
+websocket = []
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rcgen.workspace = true
+ring.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+wicket-keyring.workspace = true
+wicket-net.workspace = true

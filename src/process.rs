@@ -6,7 +6,8 @@ use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, PosixSpawnFlags, posix_s
 use nix::sys::signal::{SigSet, SigmaskHow, Signal, kill};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
-use signal_hook::iterator::Signals;
+use signal_hook::iterator::{SignalsInfo, exfiltrator::WithOrigin};
+type Signals = SignalsInfo<WithOrigin>;
 use std::ffi::{CString, OsString};
 use std::io::{self, IsTerminal};
 use std::os::unix::ffi::OsStrExt;
@@ -107,14 +108,45 @@ fn wait_for_child(child: Pid, headless: bool, mut signals: Signals) -> Result<u8
             _ => {}
         }
         let notice = notices.next().context("signal monitor closed")?;
-        let signal = Signal::try_from(notice)?;
-        if signal != Signal::SIGCHLD {
+        let signal = Signal::try_from(notice.signal)?;
+        let from_terminal = !headless
+            && matches!(signal, Signal::SIGINT | Signal::SIGQUIT | Signal::SIGHUP)
+            && terminal_delivered(child, notice.process.map(|sender| sender.pid));
+        if signal != Signal::SIGCHLD && !from_terminal {
             match kill(target, signal) {
                 Ok(()) | Err(Errno::ESRCH) => {}
                 Err(error) => return Err(error.into()),
             }
         }
     }
+}
+
+// The terminal sends Ctrl-C, Ctrl-\ and hangup to its whole foreground group.
+// An interactive child shares the launcher's group, so it has already received
+// the signal and a relay would deliver each keypress twice. Darwin does not
+// mark these signals: it names whichever process fed the terminal (the
+// emulator, tmux, sshd), and that process lives outside the launcher's
+// session and is still running. A sender inside the session, or one that has
+// already exited (kill(1)), used kill(2), so its signal is relayed. SIGINT from
+// a long-lived process in another session is indistinguishable from a keypress
+// here and is not relayed; SIGTERM always is.
+fn terminal_delivered(child: Pid, sender: Option<nix::libc::pid_t>) -> bool {
+    use nix::unistd::{getpgid, getpgrp, getsid, tcgetpgrp};
+    let group = getpgrp();
+    let (stdin, stdout, stderr) = (io::stdin(), io::stdout(), io::stderr());
+    let foreground = if stdin.is_terminal() {
+        tcgetpgrp(&stdin)
+    } else if stdout.is_terminal() {
+        tcgetpgrp(&stdout)
+    } else {
+        tcgetpgrp(&stderr)
+    };
+    let own = getsid(None).ok();
+    let outsider = match sender.filter(|pid| *pid > 0) {
+        Some(pid) => getsid(Some(Pid::from_raw(pid))).is_ok_and(|session| Some(session) != own),
+        None => true,
+    };
+    foreground.ok() == Some(group) && getpgid(Some(child)).ok() == Some(group) && outsider
 }
 
 #[cfg(test)]

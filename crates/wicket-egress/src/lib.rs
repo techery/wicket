@@ -1,0 +1,2820 @@
+//! Outbound connections limited to named hosts. Seatbelt can match a network
+//! destination only as "localhost" or "*", so the kernel grant is this
+//! proxy's loopback port and the proxy decides by name. The command has no
+//! resolver of its own: each permitted name is reached the way the run's
+//! [`Network`] reaches it, which by default means a public address that the
+//! proxy resolved and checked itself.
+//!
+//! One port speaks HTTP (CONNECT and absolute-form requests) and SOCKS5. A
+//! loopback port is open to every process on the machine, so a client has to
+//! present a secret that only the command of this run was told. Programs
+//! that cannot sign in, such as the `nc` behind `ssh`, get Unix sockets in a
+//! directory of the run's own: one for each `host:port` the profile lists.
+//!
+//! Most hosts get an opaque tunnel. A host that is read-only, or that receives
+//! a masked credential, has its TLS terminated here with a certificate from a
+//! per-run authority, so each request can be checked and the real credential
+//! put in place of its stand-in before the request leaves, re-encrypted, for
+//! the verified upstream. The authority's key never leaves this process.
+//! Plain HTTP goes through the same checks request by request, and never
+//! carries a credential.
+//!
+//! On an opened host a command that speaks HTTP/2 is offered it where the
+//! real server speaks it too, and a request then travels as HTTP/2 the
+//! whole way. That is what gRPC needs: its streams and trailers do not
+//! survive a change of protocol in the middle. A gRPC message states its
+//! own length, so nothing in one is replaced by a value of another length:
+//! credentials are put into the headers of a call, and a real value in an
+//! answer is covered by filler of its own length.
+use anyhow::{Context as _, Result, ensure};
+use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
+use hyper::{
+    Request, Response, StatusCode,
+    body::{Body as HttpBody, Bytes, Frame, Incoming},
+    client::conn::http1::SendRequest,
+    header::{self, HeaderName, HeaderValue},
+    service::service_fn,
+};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    convert::Infallible,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
+use tokio_rustls::{
+    LazyConfigAcceptor,
+    rustls::{
+        ServerConfig,
+        pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
+        server::Acceptor,
+    },
+};
+use wicket_net::{HostRule as Rule, Network, canonical_host as canonical, permitted};
+
+mod capture;
+mod policy;
+mod sigv4;
+#[cfg(feature = "websocket")]
+mod upgrade;
+use policy::Policy;
+pub use policy::valid_request_rule;
+pub use wicket_keyring::{AwsKeys, Credential, Keyring, Program};
+
+const HEAD_LIMIT: usize = 16 * 1024;
+// The names of the two protocols in a TLS handshake.
+const H2: &[u8] = b"h2";
+const HTTP1: &[u8] = b"http/1.1";
+// The headers of one HTTP/2 request or answer. The library's own limit is a
+// quarter of this, which a long sign-on token alone can pass.
+const HEADER_LIST_LIMIT: u32 = 64 * 1024;
+/// The user name a client of the proxy presents with this run's secret.
+const PROXY_USER: &str = "wicket";
+
+/// Told what the proxy refused or could not do, one line at a time, for
+/// whoever started the run. A line never holds a credential.
+pub type Report = Arc<dyn Fn(&str) + Send + Sync>;
+
+fn rule(entry: &str) -> Option<Rule> {
+    Rule::parse(entry)
+}
+
+/// Whether `entry` names a host the proxy can be asked to reach.
+pub fn valid_entry(entry: &str) -> bool {
+    rule(entry).is_some()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// `host` or `host:port`, with the host in its canonical spelling.
+fn authority(text: &str, default: u16) -> Option<(String, u16)> {
+    match text.rsplit_once(':') {
+        Some((host, port)) => Some((canonical(host)?, port.parse().ok().filter(|p| *p > 0)?)),
+        None => Some((canonical(text)?, default)),
+    }
+}
+
+// What the proxy reads of a connection's first request before it knows what
+// kind of connection this is.
+struct First {
+    // `CONNECT host:port`: the destination of a tunnel.
+    connect: Option<(String, u16)>,
+    // What the client presented to the proxy itself.
+    login: Option<String>,
+}
+
+fn first(head: &[u8]) -> Option<First> {
+    let text = std::str::from_utf8(head).ok()?;
+    let (line, headers) = text.split_once("\r\n")?;
+    let mut parts = line.split(' ');
+    let (method, uri, version) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+        return None;
+    }
+    let login = headers.split("\r\n").find_map(|header| {
+        let (name, value) = header.split_once(':')?;
+        name.eq_ignore_ascii_case("proxy-authorization")
+            .then(|| value.trim().to_owned())
+    });
+    let connect = match method {
+        "CONNECT" => Some(authority(uri, 443)?),
+        _ => None,
+    };
+    Some(First { connect, login })
+}
+
+// The host a plain HTTP request names in its request line.
+fn plain_target(uri: &hyper::Uri) -> Option<(String, u16)> {
+    // A user name in the URL is for the origin, which this proxy does not
+    // sign in to.
+    let plain = uri.scheme_str() == Some("http")
+        && uri
+            .authority()
+            .is_some_and(|authority| !authority.as_str().contains('@'));
+    if !plain {
+        return None;
+    }
+    let port = uri.port_u16().unwrap_or(80);
+    (port > 0).then_some((canonical(uri.host()?)?, port))
+}
+
+// ---- masked credentials -------------------------------------------------
+
+// The command holds `stand_in`. The real value exists only in this process
+// and is written only into requests for the credential's own hosts, so a
+// stand-in sent anywhere else arrives as the useless stand-in.
+struct Secret {
+    name: String,
+    stand_in: String,
+    // Asked for at each request, so a renewed value is used at once.
+    real: Credential<String>,
+    hosts: Vec<Rule>,
+}
+
+const STAND_IN_PREFIX: &str = "fake_value_";
+
+// Padded to the real length where that is longer, so replacing it in a
+// request body leaves Content-Length valid.
+fn stand_in(real_len: usize) -> Result<String> {
+    let mut seed = vec![0u8; 16 + real_len / 2 + 1];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut seed)
+        .ok()
+        .context("random credential stand-in")?;
+    let mut value = format!("{STAND_IN_PREFIX}{}", hex(&seed));
+    value.truncate(real_len.max(STAND_IN_PREFIX.len() + 32));
+    Ok(value)
+}
+
+type Pairs = Arc<Vec<(Vec<u8>, Vec<u8>)>>;
+
+// ---- signing identities -------------------------------------------------
+
+// A credential that signs requests instead of travelling in them. The
+// command signs with `stand_in`; requests to `hosts` are signed again with
+// `real`, which never leaves this process.
+struct Signer {
+    hosts: Vec<Rule>,
+    stand_in: AwsKeys,
+    real: Credential<AwsKeys>,
+}
+
+// A body is hashed before it is signed, so it is held in memory. Services
+// that take large bodies declare the digest in a header instead.
+const SIGNED_BODY_LIMIT: usize = 16 * 1024 * 1024;
+
+// An access key that reads as one, and as a fake.
+fn stand_in_access_key() -> Result<String> {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut seed = [0u8; 12];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut seed)
+        .ok()
+        .context("random access key stand-in")?;
+    let tail: String = seed
+        .iter()
+        .map(|b| char::from(ALPHABET[usize::from(b % 32)]))
+        .collect();
+    Ok(format!("AKIAFAKE{tail}"))
+}
+
+fn replace_all(input: &[u8], pairs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let (out, rest) = substitute(input, pairs, true);
+    debug_assert!(rest.is_empty());
+    out
+}
+
+// Replace every complete stand-in. Unless `last`, hold back a tail that
+// could be the start of a stand-in continued in the next chunk.
+fn substitute(input: &[u8], pairs: &[(Vec<u8>, Vec<u8>)], last: bool) -> (Vec<u8>, Vec<u8>) {
+    let mut out = Vec::with_capacity(input.len());
+    let mut at = 0;
+    while at < input.len() {
+        let rest = &input[at..];
+        if let Some((from, to)) = pairs.iter().find(|(from, _)| rest.starts_with(from)) {
+            out.extend_from_slice(to);
+            at += from.len();
+        } else if !last && pairs.iter().any(|(from, _)| from.starts_with(rest)) {
+            break;
+        } else {
+            out.push(rest[0]);
+            at += 1;
+        }
+    }
+    (out, input[at..].to_vec())
+}
+
+// Where the messages of a gRPC stream end. Each begins with one byte of
+// flags and four of length.
+#[derive(Default)]
+struct Framing {
+    prefix: [u8; 5],
+    have: usize,
+    left: usize,
+}
+
+impl Framing {
+    // Takes the next bytes of the stream, and says whether they end where
+    // a message does.
+    fn ends_with(&mut self, mut bytes: &[u8]) -> bool {
+        while !bytes.is_empty() {
+            if self.left > 0 {
+                let taken = self.left.min(bytes.len());
+                self.left -= taken;
+                bytes = &bytes[taken..];
+                continue;
+            }
+            let taken = (self.prefix.len() - self.have).min(bytes.len());
+            self.prefix[self.have..self.have + taken].copy_from_slice(&bytes[..taken]);
+            self.have += taken;
+            bytes = &bytes[taken..];
+            if self.have == self.prefix.len() {
+                let [_, length @ ..] = self.prefix;
+                self.left = u32::from_be_bytes(length) as usize;
+                self.have = 0;
+            }
+        }
+        self.left == 0 && self.have == 0
+    }
+}
+
+// A body with one set of values replaced by another as it streams: a
+// request's stand-ins by real values, or the real values in an answer by
+// what the command may see. A value the scan cannot see (compressed or
+// re-encoded) goes out as it came.
+struct Substituting {
+    inner: Incoming,
+    pairs: Pairs,
+    // What is replaced in the trailers.
+    closing: Pairs,
+    // Set for gRPC, whose messages are let go of whole.
+    framing: Option<Framing>,
+    held: Vec<u8>,
+    trailers: Option<Frame<Bytes>>,
+    finished: bool,
+}
+
+impl HttpBody for Substituting {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        let this = self.get_mut();
+        loop {
+            if this.finished {
+                return Poll::Ready(this.trailers.take().map(Ok));
+            }
+            let frame = match Pin::new(&mut this.inner).poll_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
+                Poll::Ready(frame) => frame.map(|f| f.expect("checked above")),
+            };
+            let (chunk, last) = match frame {
+                Some(frame) => match frame.into_data() {
+                    Ok(data) => (data, false),
+                    Err(other) => {
+                        this.trailers = Some(match other.into_trailers() {
+                            Ok(mut trailers) => {
+                                substitute_headers(&mut trailers, &this.closing);
+                                Frame::trailers(trailers)
+                            }
+                            Err(other) => other,
+                        });
+                        (Bytes::new(), true)
+                    }
+                },
+                None => (Bytes::new(), true),
+            };
+            // Nothing is held back past the end of a gRPC message: its
+            // reader waits for the last byte, and on a stream the next
+            // message may be long in coming.
+            let whole = this
+                .framing
+                .as_mut()
+                .is_some_and(|framing| framing.ends_with(&chunk));
+            this.held.extend_from_slice(&chunk);
+            let (out, rest) = substitute(&this.held, &this.pairs, last || whole);
+            this.held = rest;
+            this.finished = last;
+            if !out.is_empty() {
+                return Poll::Ready(Some(Ok(Frame::data(Bytes::from(out)))));
+            }
+        }
+    }
+}
+
+// ---- per-run certificate authority --------------------------------------
+
+struct Authority {
+    certificate: rcgen::Certificate,
+    key: rcgen::KeyPair,
+    leaves: Mutex<HashMap<String, Arc<ServerConfig>>>,
+}
+
+// Civil date for a day count since 1970-01-01.
+fn civil(days: i64) -> (i32, u8, u8) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year as i32, month as u8, day as u8)
+}
+
+// Valid from yesterday for a few weeks: the authority dies with the run.
+fn validity(params: &mut rcgen::CertificateParams) {
+    let today = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| (d.as_secs() / 86_400) as i64);
+    let date = |days| {
+        let (y, m, d) = civil(days);
+        rcgen::date_time_ymd(y, m, d)
+    };
+    params.not_before = date(today - 1);
+    params.not_after = date(today + 30);
+}
+
+impl Authority {
+    fn new() -> Result<Self> {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Wicket per-run egress authority");
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        validity(&mut params);
+        let key = rcgen::KeyPair::generate()?;
+        Ok(Self {
+            certificate: params.self_signed(&key)?,
+            key,
+            leaves: Mutex::new(HashMap::new()),
+        })
+    }
+
+    // The TLS identity the command sees for `host`. `http2` also offers
+    // HTTP/2, for a host whose real server speaks it.
+    fn server(&self, host: &str, http2: bool) -> Result<Arc<ServerConfig>> {
+        let plain = self.plain_server(host)?;
+        if !http2 {
+            return Ok(plain);
+        }
+        let mut both = (*plain).clone();
+        both.alpn_protocols = vec![H2.to_vec(), HTTP1.to_vec()];
+        Ok(Arc::new(both))
+    }
+
+    // The certificate always names the host the tunnel was opened for,
+    // whatever server name the client asks for.
+    fn plain_server(&self, host: &str) -> Result<Arc<ServerConfig>> {
+        if let Some(found) = self.leaves.lock().ok().and_then(|l| l.get(host).cloned()) {
+            return Ok(found);
+        }
+        let mut params = rcgen::CertificateParams::new(vec![host.to_owned()])?;
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, host);
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        validity(&mut params);
+        let key = rcgen::KeyPair::generate()?;
+        let leaf = params.signed_by(&key, &self.certificate, &self.key)?;
+        let mut config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )?;
+        config.alpn_protocols = vec![HTTP1.to_vec()];
+        let config = Arc::new(config);
+        if let Ok(mut leaves) = self.leaves.lock() {
+            if leaves.len() < 256 {
+                leaves.insert(host.to_owned(), config.clone());
+            }
+        }
+        Ok(config)
+    }
+}
+
+// ---- proxy ---------------------------------------------------------------
+
+#[derive(Default)]
+struct Tally {
+    allowed: AtomicU64,
+    inspected: AtomicU64,
+    #[cfg_attr(not(feature = "websocket"), allow(dead_code))]
+    upgraded: AtomicU64,
+    failed: AtomicU64,
+    refused: Mutex<BTreeSet<String>>,
+    // How often each credential was put into a request, by name.
+    applied: Mutex<BTreeMap<String, u64>>,
+}
+
+struct Proxy {
+    allow: Vec<Rule>,
+    // Hosts whose requests are limited by method and path.
+    policies: Vec<Policy>,
+    secrets: Vec<Secret>,
+    signers: Vec<Signer>,
+    // Hosts whose answers hold tokens, and the tokens issued so far.
+    issuers: Vec<capture::Issuer>,
+    issued: capture::Issued,
+    authority: Option<Authority>,
+    network: Arc<Network>,
+    tally: Tally,
+    // What a client of the TCP port must present: this run's own secret.
+    // Any process on the machine can reach a loopback port, and only the
+    // command of this run was told the secret.
+    secret: String,
+    report: Report,
+    // Open WebSockets on opened hosts.
+    #[cfg_attr(not(feature = "websocket"), allow(dead_code))]
+    upgrades: Arc<tokio::sync::Semaphore>,
+}
+
+// What an opened tunnel does after its HTTP ends: relay an upgraded stream.
+type Pump = Arc<Mutex<Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>>;
+
+type Outgoing = BoxBody<Bytes, hyper::Error>;
+
+// Compare two secrets without revealing where they differ.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+impl Proxy {
+    fn policy(&self, host: &str, port: u16, default_port: u16) -> Option<&Policy> {
+        self.policies
+            .iter()
+            .find(|policy| policy.hosts.matches(host, port, default_port))
+    }
+    fn permitted(&self, host: &str, port: u16, default_port: u16) -> bool {
+        permitted(&self.allow, host, port, default_port)
+            || self.policy(host, port, default_port).is_some()
+    }
+    // Stand-in and real value of everything that may be sent to this host:
+    // the profile's credentials as they are now, and tokens issued so far.
+    fn pairs(&self, host: &str, port: u16) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut pairs = Vec::new();
+        for secret in &self.secrets {
+            if !permitted(&secret.hosts, host, port, 443) {
+                continue;
+            }
+            match secret.real.get() {
+                Ok(real) => pairs.push((
+                    secret.stand_in.clone().into_bytes(),
+                    real.as_bytes().to_vec(),
+                )),
+                // Its stand-in then leaves as it is, and the request fails.
+                Err(error) => self.note(&format!("{error:#}")),
+            }
+        }
+        pairs.extend(self.issued.pairs(host, port));
+        pairs
+    }
+    fn signer(&self, host: &str, port: u16) -> Option<&Signer> {
+        self.signers
+            .iter()
+            .find(|signer| permitted(&signer.hosts, host, port, 443))
+    }
+    // The issuer whose answer to a request for `path` may hold tokens.
+    fn issuer(&self, host: &str, port: u16, path: &str) -> Option<&capture::Issuer> {
+        self.issuers
+            .iter()
+            .find(|issuer| issuer.host.matches(host, port, 443) && issuer.answers(path))
+    }
+    // Hosts the launcher talks to itself: those with request rules, those
+    // that receive a credential, a signature or an issued token, those that
+    // issue tokens, and those it presents a certificate to.
+    fn inspected(&self, host: &str, port: u16) -> bool {
+        self.policy(host, port, 443).is_some()
+            || self
+                .secrets
+                .iter()
+                .any(|secret| permitted(&secret.hosts, host, port, 443))
+            || self.signer(host, port).is_some()
+            || self
+                .issuers
+                .iter()
+                .any(|issuer| issuer.sends_to(host, port))
+            || self.network.presents_certificate(host)
+    }
+    // One line for whoever started the run, each distinct line once.
+    fn note(&self, line: &str) {
+        if let Ok(mut refused) = self.tally.refused.lock() {
+            if refused.len() < 256 && refused.insert(line.to_owned()) {
+                (self.report)(line);
+            }
+        }
+    }
+    fn refusal(&self, name: &str) {
+        self.note(&format!("egress to {name} is not in allow_domains"));
+    }
+    fn failure(&self, what: &str) {
+        self.tally.failed.fetch_add(1, Relaxed);
+        self.note(what);
+    }
+    // Record that the named credentials were put into a request.
+    fn applied(&self, names: impl IntoIterator<Item = String>) {
+        if let Ok(mut applied) = self.tally.applied.lock() {
+            for name in names {
+                *applied.entry(name).or_default() += 1;
+            }
+        }
+    }
+    // Whether a client presented this run's secret to the proxy.
+    fn knows(&self, login: Option<&[u8]>) -> bool {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let expected = format!(
+            "Basic {}",
+            STANDARD.encode(format!("{PROXY_USER}:{}", self.secret))
+        );
+        login.is_some_and(|presented| same(presented, expected.as_bytes()))
+    }
+
+    async fn dial(&self, host: &str, port: u16) -> Result<TcpStream> {
+        self.network.dial(host, port).await
+    }
+}
+
+// What the proxy itself said, kept beside the answer that says it.
+#[derive(Clone)]
+struct Own(Arc<str>);
+
+// An answer of the proxy's own, in place of the host's.
+fn text(status: StatusCode, message: String) -> Response<Outgoing> {
+    let said = Own(message.trim_end().into());
+    let mut response = Response::new(
+        Full::new(Bytes::from(message))
+            .map_err(|never| match never {})
+            .boxed(),
+    );
+    *response.status_mut() = status;
+    response.extensions_mut().insert(said);
+    response
+}
+
+// Whether these are the headers of a gRPC call, or of the answer to one.
+fn grpc(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|kind| kind.as_bytes().starts_with(b"application/grpc"))
+}
+
+// The proxy's own answer to a gRPC call, as gRPC says such things: a status
+// and a message, which reach the caller as they are. An HTTP error would
+// reach it as a guess at what the status meant, without the reason.
+fn grpc_answer(kind: HeaderValue, status: StatusCode, said: &str) -> Response<Outgoing> {
+    let code = match status {
+        // PERMISSION_DENIED
+        StatusCode::FORBIDDEN
+        | StatusCode::METHOD_NOT_ALLOWED
+        | StatusCode::MISDIRECTED_REQUEST => "7",
+        // RESOURCE_EXHAUSTED
+        StatusCode::PAYLOAD_TOO_LARGE => "8",
+        // UNIMPLEMENTED
+        StatusCode::NOT_IMPLEMENTED => "12",
+        // UNAVAILABLE
+        StatusCode::BAD_GATEWAY => "14",
+        // UNAUTHENTICATED
+        StatusCode::PROXY_AUTHENTICATION_REQUIRED => "16",
+        // INTERNAL
+        _ => "13",
+    };
+    // The message travels percent-encoded.
+    let mut message = String::new();
+    for byte in said.bytes() {
+        match byte {
+            b' '..=b'~' if byte != b'%' => message.push(char::from(byte)),
+            _ => message.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    let mut answer = Response::new(
+        Full::new(Bytes::new())
+            .map_err(|never| match never {})
+            .boxed(),
+    );
+    let headers = answer.headers_mut();
+    headers.insert(header::CONTENT_TYPE, kind);
+    headers.insert("grpc-status", HeaderValue::from_static(code));
+    if let Ok(message) = HeaderValue::from_str(&message) {
+        headers.insert("grpc-message", message);
+    }
+    answer
+}
+
+// `headers` is further header lines, each ending in CRLF.
+async fn refuse(client: &mut TcpStream, status: &str, headers: &str, message: &str) {
+    let reply = format!(
+        "HTTP/1.1 {status}\r\n{headers}Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{message}",
+        message.len()
+    );
+    let _ = client.write_all(reply.as_bytes()).await;
+}
+
+// The real credential inside `Authorization: Basic`, where a stand-in sits
+// base64-encoded next to a user name. `None` when there is nothing to change.
+fn basic(value: &[u8], pairs: &[(Vec<u8>, Vec<u8>)]) -> Option<Vec<u8>> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let text = std::str::from_utf8(value).ok()?;
+    let (scheme, encoded) = text.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = STANDARD.decode(encoded.trim()).ok()?;
+    let replaced = replace_all(&decoded, pairs);
+    (replaced != decoded).then(|| format!("Basic {}", STANDARD.encode(replaced)).into_bytes())
+}
+const HOP_BY_HOP: [&str; 7] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authorization",
+    "te",
+    "transfer-encoding",
+    "upgrade",
+];
+
+fn copy_headers(from: &hyper::HeaderMap, to: &mut hyper::HeaderMap) {
+    for (name, value) in from {
+        if !HOP_BY_HOP.contains(&name.as_str()) {
+            to.append(name.clone(), value.clone());
+        }
+    }
+}
+
+#[cfg(feature = "websocket")]
+fn empty() -> Outgoing {
+    Full::new(Bytes::new())
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+// Real values in place of stand-ins, in every header. `Authorization: Basic`
+// carries its stand-in encoded, so it is decoded first.
+fn substitute_headers(headers: &mut hyper::HeaderMap, pairs: &[(Vec<u8>, Vec<u8>)]) {
+    for (name, value) in headers.iter_mut() {
+        let encoded = (name == header::AUTHORIZATION)
+            .then(|| basic(value.as_bytes(), pairs))
+            .flatten();
+        let replaced = encoded.unwrap_or_else(|| replace_all(value.as_bytes(), pairs));
+        if replaced != value.as_bytes() {
+            if let Ok(mut real) = HeaderValue::from_bytes(&replaced) {
+                real.set_sensitive(true);
+                *value = real;
+            }
+        }
+    }
+}
+
+// Everything outside RFC 3986 `unreserved` is escaped, so a real value with
+// `&`, `=`, `+`, `#` or `%` stays one query value.
+fn percent_encode(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() * 3);
+    for &b in raw {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b);
+        } else {
+            out.extend_from_slice(format!("%{b:02X}").as_bytes());
+        }
+    }
+    out
+}
+
+// The request target for the upstream, with stand-ins in the query replaced.
+// A stand-in is made of unreserved characters, so it appears as it is however
+// the client encoded its URL. A result that does not parse keeps the stand-in.
+fn upstream_target(uri: &hyper::Uri, pairs: &[(Vec<u8>, Vec<u8>)]) -> hyper::Uri {
+    let original: hyper::Uri = uri
+        .path_and_query()
+        .and_then(|p| p.as_str().parse().ok())
+        .unwrap_or_else(|| hyper::Uri::from_static("/"));
+    let Some(query) = uri.query() else {
+        return original;
+    };
+    let encoded: Vec<_> = pairs
+        .iter()
+        .map(|(stand_in, real)| (stand_in.clone(), percent_encode(real)))
+        .collect();
+    let replaced = replace_all(query.as_bytes(), &encoded);
+    if replaced == query.as_bytes() {
+        return original;
+    }
+    let mut rebuilt = uri.path().as_bytes().to_vec();
+    rebuilt.push(b'?');
+    rebuilt.extend_from_slice(&replaced);
+    hyper::Uri::try_from(rebuilt).unwrap_or(original)
+}
+
+// The `Host` of a request for `host`, with the port only where it is not the
+// scheme's own.
+fn host_header(host: &str, port: u16, default_port: u16) -> Option<HeaderValue> {
+    let authority = if port == default_port {
+        host.to_owned()
+    } else {
+        format!("{host}:{port}")
+    };
+    HeaderValue::from_str(&authority).ok()
+}
+
+#[cfg(feature = "websocket")]
+fn authority_header(host: &str, port: u16) -> Option<HeaderValue> {
+    host_header(host, port, 443)
+}
+
+// A request's target in absolute form: what a forward proxy takes for plain
+// HTTP, and the only form HTTP/2 has.
+fn absolute_target(uri: &hyper::Uri, scheme: &str, host: &str, port: u16) -> hyper::Uri {
+    let path = uri.path_and_query().map_or("/", |path| path.as_str());
+    let usual = if scheme == "https" { 443 } else { 80 };
+    let authority = if port == usual {
+        host.to_owned()
+    } else {
+        format!("{host}:{port}")
+    };
+    format!("{scheme}://{authority}{path}")
+        .parse()
+        .unwrap_or_else(|_| hyper::Uri::from_static("/"))
+}
+
+// A verified TLS connection to the host the tunnel was opened for. `offer`
+// names the protocols the proxy is ready to speak on it, most wanted first.
+async fn tls_upstream(
+    proxy: &Proxy,
+    host: &str,
+    port: u16,
+    offer: &[&[u8]],
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let stream = proxy.dial(host, port).await?;
+    let name = ServerName::try_from(host.to_owned())?;
+    let connector = proxy.network.tls_for(host);
+    let handshake = async {
+        match offer {
+            [] => connector.connect(name, stream).await,
+            _ => {
+                let offered = offer.iter().map(|protocol| protocol.to_vec()).collect();
+                connector.with_alpn(offered).connect(name, stream).await
+            }
+        }
+    };
+    timeout(Duration::from_secs(10), handshake)
+        .await?
+        .with_context(|| format!("TLS to {host}"))
+}
+
+// An upstream connection that takes requests.
+enum Channel {
+    // One at a time.
+    H1(SendRequest<Outgoing>),
+    // Many at once.
+    H2(hyper::client::conn::http2::SendRequest<Outgoing>),
+}
+
+// A connection ready to carry requests for `host`. For an opened tunnel it
+// is TLS that the proxy verified, speaking whichever of `offer` the server
+// chose. For plain HTTP it is the host itself, or the forward proxy, which
+// then takes requests in absolute form.
+async fn connect_upstream(
+    proxy: &Proxy,
+    host: &str,
+    port: u16,
+    secure: bool,
+    offer: &[&[u8]],
+) -> Result<Channel> {
+    if secure {
+        let tls = tls_upstream(proxy, host, port, offer).await?;
+        if tls.get_ref().1.alpn_protocol() == Some(H2) {
+            let mut http = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+            http.timer(hyper_util::rt::TokioTimer::new())
+                .max_header_list_size(HEADER_LIST_LIMIT);
+            let (sender, connection) = http.handshake(TokioIo::new(tls)).await?;
+            tokio::spawn(connection);
+            return Ok(Channel::H2(sender));
+        }
+        ensure!(offer != [H2], "{host} does not speak HTTP/2");
+        let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
+        tokio::spawn(connection);
+        return Ok(Channel::H1(sender));
+    }
+    let stream = match proxy.network.via_proxy(host) {
+        true => proxy.network.dial_proxy().await?,
+        false => proxy.dial(host, port).await?,
+    };
+    let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    tokio::spawn(connection);
+    Ok(Channel::H1(sender))
+}
+
+// One connection from the command, and the upstream connection its requests
+// are sent on.
+struct Session {
+    proxy: Arc<Proxy>,
+    // The host an opened tunnel is for. Plain HTTP has none: each request
+    // names its own.
+    tunnel: Option<(Arc<str>, u16)>,
+    // Whether the command speaks HTTP/2 on this connection. Its requests
+    // then leave as HTTP/2 too.
+    http2: bool,
+    upstream: tokio::sync::Mutex<Option<Sender>>,
+    // Where an upgraded stream is left for the connection's task to relay.
+    #[cfg_attr(not(feature = "websocket"), allow(dead_code))]
+    pump: Pump,
+}
+
+struct Sender {
+    host: Arc<str>,
+    port: u16,
+    send: Channel,
+}
+
+fn unknown_client() -> Response<Outgoing> {
+    let mut response = text(
+        StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+        "wicket: this proxy serves the command of one run, which finds its login in HTTPS_PROXY\n"
+            .into(),
+    );
+    response.headers_mut().insert(
+        header::PROXY_AUTHENTICATE,
+        HeaderValue::from_static("Basic realm=\"wicket\""),
+    );
+    response
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+// Whether a stand-in is in the request's headers or query, where the proxy
+// replaces it at once.
+fn carries(parts: &hyper::http::request::Parts, stand_in: &[u8]) -> bool {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let basic = |value: &HeaderValue| {
+        let text = value.to_str().ok()?;
+        let (scheme, encoded) = text.split_once(' ')?;
+        scheme
+            .eq_ignore_ascii_case("basic")
+            .then(|| STANDARD.decode(encoded.trim()).ok())
+            .flatten()
+    };
+    parts
+        .uri
+        .query()
+        .is_some_and(|query| contains(query.as_bytes(), stand_in))
+        || parts.headers.iter().any(|(name, value)| {
+            contains(value.as_bytes(), stand_in)
+                || (name == header::AUTHORIZATION
+                    && basic(value).is_some_and(|decoded| contains(&decoded, stand_in)))
+        })
+}
+
+// A real value shorter than this is not searched for in responses: it could
+// be part of something unrelated.
+const MIN_MASKED: usize = 12;
+// A token response is read whole before any of it is passed on.
+const TOKEN_RESPONSE_LIMIT: usize = 1024 * 1024;
+
+// One request from the command, on an opened tunnel or over plain HTTP:
+// where it goes, whether it may, what is put into it, and what is taken out
+// of the answer. The steps run in this order because each depends on the
+// one before. A signature covers the request as it finally leaves, and an
+// issued token has to be kept before the answer is searched for values to
+// hide.
+// One request of the command and its answer: the host's, or the proxy's
+// own, which a gRPC client hears the way it hears everything else.
+async fn relay(
+    request: Request<Incoming>,
+    session: Arc<Session>,
+) -> Result<Response<Outgoing>, Infallible> {
+    let call = Some(request.headers())
+        .filter(|headers| grpc(headers))
+        .and_then(|headers| headers.get(header::CONTENT_TYPE).cloned());
+    let Ok(answer) = forward(request, session).await;
+    Ok(match (call, answer.extensions().get::<Own>()) {
+        (Some(kind), Some(Own(said))) => grpc_answer(kind, answer.status(), said),
+        _ => answer,
+    })
+}
+
+async fn forward(
+    request: Request<Incoming>,
+    session: Arc<Session>,
+) -> Result<Response<Outgoing>, Infallible> {
+    let proxy = &session.proxy;
+    if request.method() == hyper::Method::CONNECT {
+        return Ok(text(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "wicket: CONNECT opens a connection and cannot follow other requests on one\n".into(),
+        ));
+    }
+
+    // 1. Where to. An opened tunnel has one destination. A plain request
+    //    names its own, and shows the run's secret each time.
+    let (host, port, secure): (Arc<str>, u16, bool) = match &session.tunnel {
+        Some((host, port)) => {
+            // HTTP/2 carries the name in the request line, not in a header.
+            let named = request
+                .headers()
+                .get(header::HOST)
+                .and_then(|h| h.to_str().ok())
+                .or_else(|| request.uri().authority().map(|a| a.as_str()))
+                .map(|h| h.rsplit_once(':').map_or(h, |(name, _)| name).to_owned());
+            if named.as_deref().and_then(canonical).as_deref() != Some(&**host) {
+                return Ok(text(
+                    StatusCode::MISDIRECTED_REQUEST,
+                    format!("wicket: this tunnel was opened for {host}\n"),
+                ));
+            }
+            (host.clone(), *port, true)
+        }
+        None => {
+            let login = request.headers().get(header::PROXY_AUTHORIZATION);
+            if !proxy.knows(login.map(HeaderValue::as_bytes)) {
+                return Ok(unknown_client());
+            }
+            let Some((host, port)) = plain_target(request.uri()) else {
+                return Ok(text(
+                    StatusCode::BAD_REQUEST,
+                    "wicket: expected CONNECT host:port or an http:// URL naming a host\n".into(),
+                ));
+            };
+            if !proxy.permitted(&host, port, 80) {
+                let name = format!("{host}:{port}");
+                proxy.refusal(&name);
+                return Ok(text(
+                    StatusCode::FORBIDDEN,
+                    format!("wicket: egress to {name} is not in allow_domains\n"),
+                ));
+            }
+            (host.into(), port, false)
+        }
+    };
+    let default_port = if secure { 443 } else { 80 };
+
+    // 2. Whether it may. A protocol switch is its own kind of request: a
+    //    two-way channel that a host's rules must name before it can open.
+    let upgrading = request.headers().contains_key(header::UPGRADE);
+    let asked = if upgrading {
+        "WEBSOCKET"
+    } else {
+        request.method().as_str()
+    };
+    if let Some(policy) = proxy.policy(&host, port, default_port) {
+        if let Err(reason) = policy.check(asked, request.uri().path()) {
+            let label = if policy.read_only {
+                "read-only"
+            } else {
+                "rules"
+            };
+            proxy.note(&format!("{asked} {host}:{port} was refused ({label})"));
+            return Ok(text(
+                StatusCode::FORBIDDEN,
+                format!("wicket: {host} {reason}\n"),
+            ));
+        }
+    }
+    if upgrading {
+        if !secure {
+            return Ok(text(
+                StatusCode::NOT_IMPLEMENTED,
+                "wicket: a protocol upgrade is relayed over TLS only; use wss://\n".into(),
+            ));
+        }
+        #[cfg(feature = "websocket")]
+        return Ok(upgrade::relay(request, host, port, proxy.clone(), session.pump.clone()).await);
+        #[cfg(not(feature = "websocket"))]
+        return Ok(text(
+            StatusCode::NOT_IMPLEMENTED,
+            "wicket: this build has no WebSocket support for a host whose TLS is opened\n".into(),
+        ));
+    }
+
+    // 3. What is put in. Credentials are written only into a tunnel whose
+    //    far end the proxy verifies itself, never into plain HTTP.
+    let pairs = match secure {
+        true => proxy.pairs(&host, port),
+        false => Vec::new(),
+    };
+    let (mut parts, body) = request.into_parts();
+    if !parts.headers.contains_key(header::HOST) {
+        // What an HTTP/2 client signed as `host`, for a signature check.
+        let named = parts.uri.authority().map(|authority| authority.as_str());
+        if let Some(value) = named.and_then(|name| HeaderValue::from_str(name).ok()) {
+            parts.headers.insert(header::HOST, value);
+        }
+    }
+    let issuer = secure
+        .then(|| proxy.issuer(&host, port, parts.uri.path()))
+        .flatten();
+    // gRPC frames each message with its length, so a value of another
+    // length in a body would break the frame. Its credentials travel in
+    // headers, and those are where they are replaced.
+    let framed = grpc(&parts.headers);
+    let rewrite_body =
+        !pairs.is_empty() && !framed && !parts.headers.contains_key(header::CONTENT_ENCODING);
+    let resized = pairs.iter().any(|(from, to)| from.len() != to.len());
+    // A request the command signed with its stand-in key pair is signed
+    // again with the real one once its final form is known.
+    let original = sigv4::Sent {
+        method: parts.method.as_str(),
+        uri: &parts.uri,
+        headers: &parts.headers,
+    };
+    let signer = secure
+        .then(|| proxy.signer(&host, port))
+        .flatten()
+        .filter(|signer| sigv4::applies(&original, &signer.stand_in));
+    let mut payload = signer
+        .and(sigv4::declared_payload(&parts.headers))
+        .map(str::to_owned);
+    // A body whose digest the client declared is not rewritten: the digest
+    // would no longer match it.
+    let rewrite_body = rewrite_body && payload.is_none();
+    let body: Outgoing = if signer.is_some() && payload.is_none() {
+        // The signature covers the body, so the body is read first.
+        let Ok(read) = Limited::new(body, SIGNED_BODY_LIMIT).collect().await else {
+            return Ok(text(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "wicket: a signed request body without a declared digest is limited to 16 MiB\n"
+                    .into(),
+            ));
+        };
+        let read = read.to_bytes();
+        let sent = match rewrite_body {
+            true => Bytes::from(replace_all(&read, &pairs)),
+            false => read,
+        };
+        payload = Some(sigv4::payload_hash(&sent));
+        Full::new(sent).map_err(|never| match never {}).boxed()
+    } else if rewrite_body {
+        Substituting {
+            inner: body,
+            pairs: Arc::new(pairs.clone()),
+            closing: Pairs::default(),
+            framing: None,
+            held: Vec::new(),
+            trailers: None,
+            finished: false,
+        }
+        .boxed()
+    } else {
+        body.boxed()
+    };
+    let mut outgoing = Request::new(body);
+    *outgoing.method_mut() = parts.method.clone();
+    // A forward proxy takes a plain request in absolute form, and so does
+    // HTTP/2, which has no other.
+    let through_parent = !secure && proxy.network.via_proxy(&host);
+    let target = upstream_target(&parts.uri, &pairs);
+    *outgoing.uri_mut() = match (through_parent, session.http2) {
+        (true, _) => absolute_target(&parts.uri, "http", &host, port),
+        (false, true) => absolute_target(&target, "https", &host, port),
+        (false, false) => target,
+    };
+    copy_headers(&parts.headers, outgoing.headers_mut());
+    // The one thing HTTP/2 lets a client say about the hop, and gRPC says it.
+    let trailers = HeaderValue::from_static("trailers");
+    if session.http2 && parts.headers.get(header::TE) == Some(&trailers) {
+        outgoing.headers_mut().insert(header::TE, trailers);
+    }
+    proxy.applied(
+        proxy
+            .secrets
+            .iter()
+            .filter(|secret| carries(&parts, secret.stand_in.as_bytes()))
+            .filter(|secret| {
+                pairs
+                    .iter()
+                    .any(|(stand_in, _)| stand_in == secret.stand_in.as_bytes())
+            })
+            .map(|secret| secret.name.clone()),
+    );
+    substitute_headers(outgoing.headers_mut(), &pairs);
+    if rewrite_body && resized {
+        // The body is re-framed as chunked once its length can change.
+        outgoing.headers_mut().remove(header::CONTENT_LENGTH);
+    }
+    if !pairs.is_empty() || issuer.is_some() {
+        // The answer is searched for values to hide, which a compressed
+        // answer would keep from view. gRPC compresses message by message
+        // and has a header of its own for what the client takes.
+        let name = match framed {
+            true => HeaderName::from_static("grpc-accept-encoding"),
+            false => header::ACCEPT_ENCODING,
+        };
+        outgoing
+            .headers_mut()
+            .insert(name, HeaderValue::from_static("identity"));
+    }
+    if let Some(value) = host_header(&host, port, default_port) {
+        outgoing.headers_mut().insert(header::HOST, value);
+    }
+    if through_parent {
+        if let Some(value) = proxy.network.proxy_authorization() {
+            if let Ok(mut value) = HeaderValue::from_str(&value) {
+                value.set_sensitive(true);
+                outgoing
+                    .headers_mut()
+                    .insert(header::PROXY_AUTHORIZATION, value);
+            }
+        }
+    }
+    if let (Some(signer), Some(payload)) = (signer, &payload) {
+        let Ok(real) = signer.real.get() else {
+            proxy.failure("the AWS keys are not available");
+            return Ok(text(
+                StatusCode::BAD_GATEWAY,
+                "wicket: the AWS keys for this host are not available\n".into(),
+            ));
+        };
+        let target = outgoing.uri().clone();
+        let headers = outgoing.headers_mut();
+        let signed = sigv4::resign(
+            &original,
+            &target,
+            headers,
+            payload,
+            &signer.stand_in,
+            &real,
+        );
+        match signed {
+            sigv4::Outcome::Refused(reason) => {
+                proxy.failure(&format!("egress to {host}: {reason}"));
+                return Ok(text(StatusCode::BAD_REQUEST, format!("wicket: {reason}\n")));
+            }
+            sigv4::Outcome::Signed => proxy.applied(["aws".to_owned()]),
+            sigv4::Outcome::Untouched => {}
+        }
+    }
+
+    // 4. Send, on the connection this session already has to that host.
+    let method = parts.method;
+    if session.http2 {
+        // The name travels in the request line. The header was there for
+        // the signature, which covers the same name.
+        outgoing.headers_mut().remove(header::HOST);
+    }
+    let mut slot = session.upstream.lock().await;
+    // A connection the far end closed while it was idle is found out here,
+    // before the request is spent on it.
+    let reusable = match slot.as_mut() {
+        Some(sender) if sender.host == host && sender.port == port => match &mut sender.send {
+            Channel::H1(send) => send.ready().await.is_ok(),
+            Channel::H2(send) => !send.is_closed(),
+        },
+        _ => false,
+    };
+    if !reusable {
+        *slot = None;
+        let offer: &[&[u8]] = if session.http2 { &[H2] } else { &[] };
+        match connect_upstream(proxy, &host, port, secure, offer).await {
+            Ok(send) => {
+                *slot = Some(Sender {
+                    host: host.clone(),
+                    port,
+                    send,
+                });
+            }
+            Err(error) => {
+                proxy.failure(&format!("egress: {error:#}"));
+                return Ok(text(
+                    StatusCode::BAD_GATEWAY,
+                    "wicket: upstream unavailable\n".into(),
+                ));
+            }
+        }
+    }
+    // An HTTP/2 connection carries many requests at once, so it is not
+    // held while one of them waits for its answer.
+    let shared = match slot.as_ref().map(|sender| &sender.send) {
+        Some(Channel::H2(send)) => Some(send.clone()),
+        _ => None,
+    };
+    let (reply, mut slot) = match shared {
+        Some(mut send) => {
+            drop(slot);
+            let reply = match send.ready().await {
+                Ok(()) => send.send_request(outgoing).await,
+                Err(error) => Err(error),
+            };
+            (reply, None)
+        }
+        None => {
+            let Some(Sender {
+                send: Channel::H1(send),
+                ..
+            }) = slot.as_mut()
+            else {
+                return Ok(text(StatusCode::BAD_GATEWAY, String::new()));
+            };
+            let reply = match send.ready().await {
+                Ok(()) => send.send_request(outgoing).await,
+                Err(error) => Err(error),
+            };
+            (reply, Some(slot))
+        }
+    };
+    // After a failure the connection is not used again.
+    let mut forget = || {
+        if let Some(slot) = slot.as_mut() {
+            **slot = None;
+        }
+    };
+    let response = match reply {
+        // Nothing asked the upstream to switch protocols.
+        Ok(response) if response.status() == StatusCode::SWITCHING_PROTOCOLS => {
+            forget();
+            return Ok(text(
+                StatusCode::BAD_GATEWAY,
+                "wicket: upstream switched protocols unasked\n".into(),
+            ));
+        }
+        Ok(response) => response,
+        Err(error) => {
+            forget();
+            proxy.failure(&format!("egress to {host}: {error}"));
+            return Ok(text(
+                StatusCode::BAD_GATEWAY,
+                "wicket: upstream request failed\n".into(),
+            ));
+        }
+    };
+    drop(slot);
+    if !secure {
+        proxy.tally.allowed.fetch_add(1, Relaxed);
+    }
+
+    // 5. What is taken out of the answer.
+    let (parts, body) = response.into_parts();
+    let mut answer = Response::new(());
+    *answer.status_mut() = parts.status;
+    copy_headers(&parts.headers, answer.headers_mut());
+    let encoded = parts.headers.contains_key(header::CONTENT_ENCODING);
+    let bodiless = method == hyper::Method::HEAD
+        || parts.status.is_informational()
+        || parts.status == StatusCode::NO_CONTENT
+        || parts.status == StatusCode::NOT_MODIFIED;
+    // 5a. A token the host issues is kept here, and the command gets a
+    //     stand-in for it. A gRPC answer is not read for one: a token
+    //     inside a message cannot give way to a stand-in of another length,
+    //     so it passes, as a token in any answer the proxy cannot read.
+    let mut whole = None;
+    let mut stream = Some(body);
+    let readable = parts.status.is_success() && !bodiless && !grpc(&parts.headers);
+    if let Some(issuer) = issuer.filter(|_| readable) {
+        let unreadable = |why: &str| {
+            proxy.failure(&format!("a token response from {host} {why}"));
+            Ok(text(
+                StatusCode::BAD_GATEWAY,
+                format!("wicket: a token response from {host} {why}, so it was not passed on\n"),
+            ))
+        };
+        if encoded {
+            return unreadable("arrived compressed");
+        }
+        let Some(body) = stream.take() else {
+            return unreadable("could not be read");
+        };
+        let Ok(read) = Limited::new(body, TOKEN_RESPONSE_LIMIT).collect().await else {
+            return unreadable("is larger than 1 MiB");
+        };
+        let read = read.to_bytes();
+        let kind = parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok());
+        let mint = || stand_in(0).ok();
+        let rewritten = capture::rewrite(&read, kind, issuer, &proxy.issued, &mint);
+        whole = Some(rewritten.map_or(read, Bytes::from));
+    }
+    // 5b. A real value the host sends back is turned into its stand-in
+    //     again, so an echo does not hand the command what it was denied.
+    let mask: Vec<(Vec<u8>, Vec<u8>)> = pairs
+        .into_iter()
+        .filter(|(_, real)| real.len() >= MIN_MASKED)
+        .map(|(stand_in, real)| (real, stand_in))
+        .collect();
+    substitute_headers(answer.headers_mut(), &mask);
+    let body: Outgoing = match (whole, stream) {
+        (Some(read), _) => {
+            let read = match mask.is_empty() {
+                true => read,
+                false => Bytes::from(replace_all(&read, &mask)),
+            };
+            answer
+                .headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(read.len()));
+            Full::new(read).map_err(|never| match never {}).boxed()
+        }
+        (None, Some(body)) if !mask.is_empty() && !encoded && !bodiless => {
+            // A gRPC message states its own length, so there a value is
+            // covered by filler as long as itself. Anywhere else its
+            // stand-in takes its place.
+            let framing = grpc(&parts.headers).then(Framing::default);
+            let shown: Vec<(Vec<u8>, Vec<u8>)> = match framing {
+                Some(_) => mask
+                    .iter()
+                    .map(|(real, _)| (real.clone(), vec![b'*'; real.len()]))
+                    .collect(),
+                None => mask.clone(),
+            };
+            if shown.iter().any(|(from, to)| from.len() != to.len()) {
+                answer.headers_mut().remove(header::CONTENT_LENGTH);
+            }
+            Substituting {
+                inner: body,
+                pairs: Arc::new(shown),
+                closing: Arc::new(mask),
+                framing,
+                held: Vec::new(),
+                trailers: None,
+                finished: false,
+            }
+            .boxed()
+        }
+        (None, Some(body)) => body.boxed(),
+        (None, None) => Full::new(Bytes::new())
+            .map_err(|never| match never {})
+            .boxed(),
+    };
+    Ok(answer.map(|()| body))
+}
+
+async fn serve_http<S>(stream: S, session: Arc<Session>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let http2 = session.http2;
+    let service = service_fn(move |request| relay(request, session.clone()));
+    if http2 {
+        let mut http = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+        http.timer(hyper_util::rt::TokioTimer::new())
+            .max_header_list_size(HEADER_LIST_LIMIT);
+        let _ = http.serve_connection(TokioIo::new(stream), service).await;
+        return;
+    }
+    let mut http = hyper::server::conn::http1::Builder::new();
+    http.timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(30));
+    let connection = http.serve_connection(TokioIo::new(stream), service);
+    #[cfg(feature = "websocket")]
+    let _ = connection.with_upgrades().await;
+    #[cfg(not(feature = "websocket"))]
+    let _ = connection.await;
+}
+
+// Terminate the command's TLS and serve its requests through `relay`.
+async fn inspect(client: TcpStream, host: String, port: u16, proxy: Arc<Proxy>) {
+    let Some(authority) = proxy.authority.as_ref() else {
+        return;
+    };
+    // The command's hello says which protocols it speaks.
+    let hello = LazyConfigAcceptor::new(Acceptor::default(), client);
+    let Ok(Ok(start)) = timeout(Duration::from_secs(10), hello).await else {
+        return;
+    };
+    let offered: Vec<&[u8]> = start
+        .client_hello()
+        .alpn()
+        .map(Iterator::collect)
+        .unwrap_or_default();
+    let speaks_h2 = offered.contains(&H2);
+    // A gRPC client, for one, speaks nothing else.
+    let only_h2 = speaks_h2 && !offered.contains(&HTTP1);
+    // HTTP/2 is offered only where a request can go on as HTTP/2, so for a
+    // command that speaks it the real server is asked first. The connection
+    // that finds out is kept for the requests to come. A command that does
+    // not speak it costs the server nothing until it asks for something.
+    let mut probed = None;
+    let mut http2 = false;
+    if speaks_h2 {
+        let probing = connect_upstream(&proxy, &host, port, true, &[H2, HTTP1]);
+        match timeout(Duration::from_secs(15), probing).await {
+            Ok(Ok(channel)) => {
+                http2 = matches!(channel, Channel::H2(_));
+                probed = Some(channel);
+            }
+            // The server did not answer, so what it speaks is not known.
+            // The command is not turned away over that here, where it
+            // would see a failed handshake: its requests try again, and
+            // are told what is wrong. They go as HTTP/1.1, which every
+            // server takes, unless the command has no such thing.
+            _ => http2 = only_h2,
+        }
+    }
+    let Ok(config) = authority.server(&host, http2) else {
+        return;
+    };
+    let Ok(Ok(stream)) = timeout(Duration::from_secs(10), start.into_stream(config)).await else {
+        return;
+    };
+    proxy.tally.inspected.fetch_add(1, Relaxed);
+    let http2 = stream.get_ref().1.alpn_protocol() == Some(H2);
+    let host: Arc<str> = host.into();
+    let kept = probed
+        .filter(|channel| matches!(channel, Channel::H2(_)) == http2)
+        .map(|send| Sender {
+            host: host.clone(),
+            port,
+            send,
+        });
+    let pump: Pump = Arc::new(Mutex::new(None));
+    let session = Arc::new(Session {
+        proxy,
+        tunnel: Some((host, port)),
+        http2,
+        upstream: tokio::sync::Mutex::new(kept),
+        pump: pump.clone(),
+    });
+    serve_http(stream, session).await;
+    // An upgraded stream is relayed here, inside this connection's task, so
+    // the proxy's connection limit covers it for as long as it lives.
+    let job = pump.lock().ok().and_then(|mut job| job.take());
+    if let Some(job) = job {
+        job.await;
+    }
+}
+
+// A stream whose first bytes were read before anyone knew who should read
+// them.
+struct Prefixed<S> {
+    head: Vec<u8>,
+    at: usize,
+    stream: S,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.at < this.head.len() {
+            let take = buffer.remaining().min(this.head.len() - this.at);
+            buffer.put_slice(&this.head[this.at..this.at + take]);
+            this.at += take;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.stream).poll_read(cx, buffer)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write(cx, data)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
+// After the destination passed the name check: either an opaque relay, or
+// TLS termination for a host whose requests must be seen. `established` and
+// `unreachable` are the protocol's own success and failure replies.
+async fn tunnel(
+    mut client: TcpStream,
+    host: String,
+    port: u16,
+    proxy: Arc<Proxy>,
+    established: &[u8],
+    unreachable: &[u8],
+    early: &[u8],
+) {
+    if proxy.inspected(&host, port) {
+        if !early.is_empty() || client.write_all(established).await.is_err() {
+            return;
+        }
+        // Only a TLS handshake may follow: anything else would pass unseen.
+        let mut first = [0u8; 1];
+        match timeout(Duration::from_secs(10), client.peek(&mut first)).await {
+            Ok(Ok(1)) if first[0] == 0x16 => inspect(client, host, port, proxy).await,
+            _ => proxy.note(&format!(
+                "egress to {host}:{port} was closed: only TLS may follow on a host the proxy opens"
+            )),
+        }
+        return;
+    }
+    let mut upstream = match proxy.dial(&host, port).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            proxy.failure(&format!("egress: {error:#}"));
+            let _ = client.write_all(unreachable).await;
+            return;
+        }
+    };
+    proxy.tally.allowed.fetch_add(1, Relaxed);
+    if client.write_all(established).await.is_ok() && upstream.write_all(early).await.is_ok() {
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    }
+}
+
+const SOCKS_REFUSED: [u8; 10] = [5, 2, 0, 1, 0, 0, 0, 0, 0, 0];
+const SOCKS_UNREACHABLE: [u8; 10] = [5, 4, 0, 1, 0, 0, 0, 0, 0, 0];
+const SOCKS_UNSUPPORTED: [u8; 10] = [5, 7, 0, 1, 0, 0, 0, 0, 0, 0];
+const SOCKS_ESTABLISHED: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+
+// SOCKS5 CONNECT by host name. The client signs in with the run's secret as
+// its password (RFC 1929). A numeric address would skip the name check and
+// is refused.
+async fn socks(mut client: TcpStream, proxy: Arc<Proxy>) {
+    let request = async {
+        let mut greeting = [0u8; 2];
+        client.read_exact(&mut greeting).await.ok()?;
+        let mut methods = vec![0u8; usize::from(greeting[1])];
+        client.read_exact(&mut methods).await.ok()?;
+        // The only method on offer is a user name and password.
+        if !methods.contains(&2) {
+            let _ = client.write_all(&[5, 0xff]).await;
+            return None;
+        }
+        client.write_all(&[5, 2]).await.ok()?;
+        let mut start = [0u8; 2];
+        client.read_exact(&mut start).await.ok()?;
+        let mut user = vec![0u8; usize::from(start[1])];
+        client.read_exact(&mut user).await.ok()?;
+        let mut length = [0u8; 1];
+        client.read_exact(&mut length).await.ok()?;
+        let mut password = vec![0u8; usize::from(length[0])];
+        client.read_exact(&mut password).await.ok()?;
+        let known = start[0] == 1
+            && user == PROXY_USER.as_bytes()
+            && same(&password, proxy.secret.as_bytes());
+        client.write_all(&[1, u8::from(!known)]).await.ok()?;
+        if !known {
+            return None;
+        }
+        let mut head = [0u8; 4];
+        client.read_exact(&mut head).await.ok()?;
+        if head[0] != 5 || head[1] != 1 {
+            let _ = client.write_all(&SOCKS_UNSUPPORTED).await;
+            return None;
+        }
+        if head[3] != 3 {
+            let _ = client.write_all(&SOCKS_REFUSED).await;
+            return None;
+        }
+        let mut length = [0u8; 1];
+        client.read_exact(&mut length).await.ok()?;
+        let mut name = vec![0u8; usize::from(length[0])];
+        client.read_exact(&mut name).await.ok()?;
+        let mut port = [0u8; 2];
+        client.read_exact(&mut port).await.ok()?;
+        Some((String::from_utf8(name).ok()?, u16::from_be_bytes(port)))
+    };
+    let Ok(Some((name, port))) = timeout(Duration::from_secs(10), request).await else {
+        return;
+    };
+    let host = canonical(&name).filter(|host| port > 0 && proxy.permitted(host, port, 443));
+    let Some(host) = host else {
+        proxy.refusal(&format!("{}:{port}", name.escape_default()));
+        let _ = client.write_all(&SOCKS_REFUSED).await;
+        return;
+    };
+    tunnel(
+        client,
+        host,
+        port,
+        proxy,
+        &SOCKS_ESTABLISHED,
+        &SOCKS_UNREACHABLE,
+        &[],
+    )
+    .await;
+}
+
+async fn serve(mut client: TcpStream, proxy: Arc<Proxy>) {
+    // A SOCKS5 greeting starts with 0x05. No HTTP method does.
+    let mut sniffed = [0u8; 1];
+    match timeout(Duration::from_secs(10), client.peek(&mut sniffed)).await {
+        Ok(Ok(1)) if sniffed[0] == 5 => return socks(client, proxy).await,
+        Ok(Ok(1)) => {}
+        _ => return,
+    }
+    let mut buffer = Vec::with_capacity(2048);
+    let end = loop {
+        if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+        let mut chunk = [0u8; 2048];
+        match timeout(Duration::from_secs(10), client.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 && buffer.len() + n <= HEAD_LIMIT => {
+                buffer.extend_from_slice(&chunk[..n])
+            }
+            _ => return,
+        }
+    };
+    let Some(first) = first(&buffer[..end]) else {
+        refuse(
+            &mut client,
+            "400 Bad Request",
+            "",
+            "wicket: expected CONNECT host:port or an http:// URL naming a host\n",
+        )
+        .await;
+        return;
+    };
+    let Some((host, port)) = first.connect else {
+        // Plain HTTP: every request on the connection is read, checked and
+        // sent on by itself. Nothing is passed along unread, so a second
+        // request cannot ride on the first one's permission.
+        let session = Arc::new(Session {
+            proxy,
+            tunnel: None,
+            http2: false,
+            upstream: tokio::sync::Mutex::new(None),
+            pump: Arc::new(Mutex::new(None)),
+        });
+        let replayed = Prefixed {
+            head: buffer,
+            at: 0,
+            stream: client,
+        };
+        return serve_http(replayed, session).await;
+    };
+    if !proxy.knows(first.login.as_deref().map(str::as_bytes)) {
+        refuse(
+            &mut client,
+            "407 Proxy Authentication Required",
+            "Proxy-Authenticate: Basic realm=\"wicket\"\r\n",
+            "wicket: this proxy serves the command of one run, which finds its login in HTTPS_PROXY\n",
+        )
+        .await;
+        return;
+    }
+    let name = format!("{host}:{port}");
+    if !proxy.permitted(&host, port, 443) {
+        proxy.refusal(&name);
+        refuse(
+            &mut client,
+            "403 Forbidden",
+            "",
+            &format!("wicket: egress to {name} is not in allow_domains\n"),
+        )
+        .await;
+        return;
+    }
+    tunnel(
+        client,
+        host,
+        port,
+        proxy,
+        b"HTTP/1.1 200 Connection Established\r\n\r\n",
+        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        &buffer[end..],
+    )
+    .await;
+}
+
+// A way through for programs that cannot sign in to a proxy, such as the
+// `nc` that carries `ssh`: a Unix socket for one `host:port` the profile
+// lists, in a directory of the run's own. Whoever connects has a tunnel to
+// that destination. Only the command of this run can reach the socket, so
+// it asks for no secret. A host whose TLS the proxy opens has no socket.
+async fn raw_tunnel(
+    mut client: tokio::net::UnixStream,
+    host: Arc<str>,
+    port: u16,
+    proxy: Arc<Proxy>,
+) {
+    match proxy.dial(&host, port).await {
+        Ok(mut upstream) => {
+            proxy.tally.allowed.fetch_add(1, Relaxed);
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        }
+        Err(error) => proxy.failure(&format!("egress: {error:#}")),
+    }
+}
+
+// The destinations that get a socket: entries that name one host and one
+// port. A pattern has no single name to put on a socket.
+fn socket_destinations(allow: &BTreeSet<String>) -> Vec<(String, u16)> {
+    allow
+        .iter()
+        .filter(|entry| !entry.starts_with("*."))
+        .filter_map(|entry| {
+            let (host, port) = entry.rsplit_once(':')?;
+            Some((
+                canonical(host)?,
+                port.parse().ok().filter(|port| *port > 0)?,
+            ))
+        })
+        .collect()
+}
+
+pub struct Egress {
+    // The runtime, when the proxy has one to itself.
+    runtime: Option<tokio::runtime::Runtime>,
+    listeners: Vec<tokio::task::JoinHandle<()>>,
+    pub port: u16,
+    proxy: Arc<Proxy>,
+    trust: Option<(PathBuf, PathBuf)>,
+    // A directory of the run's own, for the tunnel sockets.
+    dir: tempfile::TempDir,
+    sockets: Vec<PathBuf>,
+}
+
+fn rules(entries: &BTreeSet<String>) -> Result<Vec<Rule>> {
+    entries
+        .iter()
+        .map(|entry| rule(entry).with_context(|| format!("invalid egress host {entry:?}")))
+        .collect()
+}
+
+/// What one run's proxy permits.
+pub struct Config<'a> {
+    pub allow: &'a BTreeSet<String>,
+    /// Hosts limited to GET, HEAD and OPTIONS.
+    pub read_only: &'a BTreeSet<String>,
+    /// Host to the requests it allows, as `METHODS /path/pattern` rules.
+    pub rules: &'a BTreeMap<String, Vec<String>>,
+    /// A credential's name to the hosts that receive its real value.
+    pub credentials: &'a BTreeMap<String, BTreeSet<String>>,
+    /// The hosts whose requests are signed with the account's AWS keys.
+    pub aws: Option<Aws<'a>>,
+    /// A host that issues tokens to what its answers hold.
+    pub tokens: &'a BTreeMap<String, Tokens>,
+    pub network: Arc<Network>,
+    /// Where the real values come from. They stay in this process.
+    pub keyring: &'a Keyring,
+    /// Receives the certificates the command should trust.
+    pub scratch: &'a Path,
+    pub report: Report,
+}
+
+/// Where requests signed with the account's AWS keys may go, and the program
+/// that prints those keys when they are not in the environment.
+pub struct Aws<'a> {
+    pub hosts: &'a BTreeSet<String>,
+    pub program: Option<&'a Program>,
+}
+
+/// What a token issuer's answers hold and where its tokens may be sent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tokens {
+    /// Hosts that accept the tokens, besides the issuer itself.
+    pub hosts: BTreeSet<String>,
+    /// Paths that answer with tokens, as rule patterns. Empty: any path.
+    pub paths: Vec<String>,
+    /// Fields that hold a token. Empty: `access_token` and `refresh_token`.
+    pub fields: Vec<String>,
+}
+
+fn issuer(host: &str, tokens: &Tokens) -> Result<capture::Issuer> {
+    let issuing = rule(host).with_context(|| format!("invalid issuer host {host:?}"))?;
+    capture::Issuer::new(issuing, &tokens.paths, &tokens.fields, rules(&tokens.hosts)?)
+        .with_context(|| format!("tokens for {host:?}: paths are patterns such as \"/oauth/token\" and fields are plain names"))
+}
+
+/// Whether `tokens` describes an issuer the proxy can serve at `host`.
+pub fn valid_tokens(host: &str, tokens: &Tokens) -> bool {
+    issuer(host, tokens).is_ok()
+}
+
+impl Egress {
+    /// A proxy with a runtime of its own.
+    pub fn start(config: Config<'_>) -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let mut egress = Self::start_on(runtime.handle(), config)?;
+        egress.runtime = Some(runtime);
+        Ok(egress)
+    }
+
+    /// The same on a runtime the caller owns, which then also carries the
+    /// run's other brokers.
+    pub fn start_on(runtime: &tokio::runtime::Handle, config: Config<'_>) -> Result<Self> {
+        let Config {
+            allow,
+            read_only,
+            rules: request_rules,
+            credentials,
+            aws,
+            tokens,
+            network,
+            keyring,
+            scratch,
+            report,
+        } = config;
+        let destinations = socket_destinations(allow);
+        let allow = rules(allow)?;
+        // Explicit rules come first, so they win over the read-only set.
+        let mut policies = Vec::new();
+        for (host, allowed) in request_rules {
+            let hosts = rule(host).with_context(|| format!("invalid egress host {host:?}"))?;
+            policies.push(
+                Policy::rules(hosts, allowed)
+                    .with_context(|| format!("invalid request rules for {host}"))?,
+            );
+        }
+        policies.extend(rules(read_only)?.into_iter().map(Policy::read_only));
+        ensure!(!allow.is_empty() || !policies.is_empty(), "no egress hosts");
+        let mut secrets = Vec::new();
+        for (name, hosts) in credentials {
+            let real = keyring.text(name)?;
+            secrets.push(Secret {
+                name: name.clone(),
+                stand_in: stand_in(real.get()?.len())?,
+                real,
+                hosts: rules(hosts)?,
+            });
+        }
+        let mut signers = Vec::new();
+        if let Some(aws) = aws {
+            let real = keyring.aws(aws.program)?;
+            let stand_in = AwsKeys {
+                access_key: stand_in_access_key()?,
+                secret_key: stand_in(40)?,
+                session_token: real
+                    .get()?
+                    .session_token
+                    .as_ref()
+                    .map(|_| stand_in(0))
+                    .transpose()?,
+            };
+            signers.push(Signer {
+                hosts: rules(aws.hosts)?,
+                stand_in,
+                real,
+            });
+        }
+        let issuers = tokens
+            .iter()
+            .map(|(host, tokens)| issuer(host, tokens))
+            .collect::<Result<Vec<_>>>()?;
+        let inspecting = !policies.is_empty()
+            || !secrets.is_empty()
+            || !signers.is_empty()
+            || !issuers.is_empty()
+            || network.has_identities();
+        let authority = inspecting.then(Authority::new).transpose()?;
+        // Certificates the command must accept: this run's authority for the
+        // hosts opened here, and the profile's own authorities for the hosts
+        // it verifies itself through an unopened tunnel.
+        let own = authority
+            .as_ref()
+            .map(|authority| authority.certificate.pem())
+            .unwrap_or_default();
+        let added = format!("{own}\n{}", network.extra_roots());
+        let trust = if added.trim().is_empty() {
+            None
+        } else {
+            let dir = scratch.join("egress-trust");
+            std::fs::create_dir(&dir)?;
+            // Tools that take one bundle still need the public roots.
+            let system = std::fs::read_to_string("/private/etc/ssl/cert.pem").unwrap_or_default();
+            let (single, bundle) = (dir.join("authority.pem"), dir.join("bundle.pem"));
+            std::fs::write(&single, &added)?;
+            std::fs::write(&bundle, format!("{added}\n{system}"))?;
+            Some((single, bundle))
+        };
+        let mut seed = [0u8; 16];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut seed)
+            .ok()
+            .context("random secret for the proxy")?;
+        let proxy = Arc::new(Proxy {
+            allow,
+            policies,
+            secrets,
+            signers,
+            issuers,
+            issued: capture::Issued::default(),
+            authority,
+            network,
+            tally: Tally::default(),
+            secret: hex(&seed),
+            report,
+            upgrades: Arc::new(tokio::sync::Semaphore::new(64)),
+        });
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("wicket-egress-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")?;
+        let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        tcp.set_nonblocking(true)?;
+        let port = tcp.local_addr()?.port();
+        let tcp = {
+            let _enter = runtime.enter();
+            TcpListener::from_std(tcp)?
+        };
+        let permits = Arc::new(tokio::sync::Semaphore::new(128));
+        let (shared, limit) = (proxy.clone(), permits.clone());
+        let mut listeners = vec![runtime.spawn(async move {
+            loop {
+                let Ok(permit) = limit.clone().acquire_owned().await else {
+                    break;
+                };
+                let Ok((client, _)) = tcp.accept().await else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                let proxy = shared.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    serve(client, proxy).await;
+                });
+            }
+        })];
+        // One socket for each destination, named by it, so a client needs
+        // nothing but the name: `nc -U <directory>/host:port`.
+        let to = dir.path().join("to");
+        std::fs::create_dir(&to)?;
+        let mut sockets = Vec::new();
+        for (host, to_port) in destinations {
+            let path = to.join(format!("{host}:{to_port}"));
+            // The proxy sees inside this host's TLS, which a raw stream
+            // would carry past it. And a socket's path has a length limit.
+            if proxy.inspected(&host, to_port) || path.as_os_str().len() >= 104 {
+                continue;
+            }
+            let unix = {
+                let _enter = runtime.enter();
+                tokio::net::UnixListener::bind(&path)?
+            };
+            sockets.push(path);
+            let (shared, limit, host): (_, _, Arc<str>) =
+                (proxy.clone(), permits.clone(), host.into());
+            listeners.push(runtime.spawn(async move {
+                loop {
+                    let Ok(permit) = limit.clone().acquire_owned().await else {
+                        break;
+                    };
+                    let Ok((client, _)) = unix.accept().await else {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    };
+                    let (proxy, host) = (shared.clone(), host.clone());
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        raw_tunnel(client, host, to_port, proxy).await;
+                    });
+                }
+            }));
+        }
+        Ok(Self {
+            runtime: None,
+            listeners,
+            port,
+            proxy,
+            trust,
+            dir,
+            sockets,
+        })
+    }
+
+    /// The Unix sockets the command may connect to, besides the port.
+    pub fn sockets(&self) -> &[PathBuf] {
+        &self.sockets
+    }
+
+    pub fn environment(&self) -> Vec<std::ffi::OsString> {
+        // The run's secret is part of the address: a client that takes its
+        // proxy from the environment signs in without knowing it does.
+        let url = format!(
+            "http://{PROXY_USER}:{}@127.0.0.1:{}",
+            self.proxy.secret, self.port
+        );
+        let mut vars: Vec<std::ffi::OsString> = Vec::new();
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            vars.push(format!("{key}={url}").into());
+        }
+        // Explicitly granted loopback endpoints stay direct.
+        for key in ["NO_PROXY", "no_proxy"] {
+            vars.push(format!("{key}=localhost,127.0.0.1,::1").into());
+        }
+        // Node's fetch and http modules read the proxy variables only on request.
+        vars.push("NODE_USE_ENV_PROXY=1".into());
+        // SSH has no resolver here and cannot sign in to a proxy, so it is
+        // pointed at the socket that carries its destination's name. A host
+        // the profile does not list with its port has no such socket.
+        // Connection sharing needs a socket under ~/.ssh, which is absent.
+        let mut ssh = std::ffi::OsString::from(
+            "GIT_SSH_COMMAND=ssh -o ControlMaster=no -o ControlPath=none \
+             -o ProxyCommand='/usr/bin/nc -U ",
+        );
+        ssh.push(self.dir.path().join("to"));
+        ssh.push("/%h:%p'");
+        vars.push(ssh);
+        if let Some((single, bundle)) = &self.trust {
+            let mut set = |key: &str, path: &Path| {
+                let mut entry = std::ffi::OsString::from(format!("{key}="));
+                entry.push(path);
+                vars.push(entry);
+            };
+            set("NODE_EXTRA_CA_CERTS", single);
+            for key in [
+                "SSL_CERT_FILE",
+                "CURL_CA_BUNDLE",
+                "REQUESTS_CA_BUNDLE",
+                "GIT_SSL_CAINFO",
+                "CARGO_HTTP_CAINFO",
+                "PIP_CERT",
+                "AWS_CA_BUNDLE",
+                // gRPC libraries carry roots of their own and read this.
+                "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+            ] {
+                set(key, bundle);
+            }
+        }
+        for secret in &self.proxy.secrets {
+            vars.push(format!("{}={}", secret.name, secret.stand_in).into());
+        }
+        // The names every AWS client reads. The values sign nothing a
+        // server accepts.
+        for signer in &self.proxy.signers {
+            let keys = &signer.stand_in;
+            vars.push(format!("AWS_ACCESS_KEY_ID={}", keys.access_key).into());
+            vars.push(format!("AWS_SECRET_ACCESS_KEY={}", keys.secret_key).into());
+            if let Some(token) = &keys.session_token {
+                vars.push(format!("AWS_SESSION_TOKEN={token}").into());
+            }
+        }
+        vars
+    }
+
+    pub fn activity(&self) -> serde_json::Value {
+        let tally = &self.proxy.tally;
+        serde_json::json!({
+            "allowed": tally.allowed.load(Relaxed),
+            "inspected": tally.inspected.load(Relaxed),
+            "upgraded": tally.upgraded.load(Relaxed),
+            "failed": tally.failed.load(Relaxed),
+            "noted": tally.refused.lock().map(|r| r.clone()).unwrap_or_default(),
+            // How often each credential was put into a request.
+            "applied": tally.applied.lock().map(|a| a.clone()).unwrap_or_default(),
+        })
+    }
+
+    pub fn stop(self) {
+        for listener in &self.listeners {
+            listener.abort();
+        }
+        if let Some(runtime) = self.runtime {
+            runtime.shutdown_timeout(Duration::from_secs(1));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn requests_are_reduced_to_a_canonical_host_or_rejected() {
+        let connect = first(
+            b"CONNECT Example.COM.:443 HTTP/1.1\r\nHost: x\r\nproxy-authorization:  Basic abc \r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(connect.connect, Some(("example.com".to_owned(), 443)));
+        assert_eq!(connect.login.as_deref(), Some("Basic abc"));
+        // Anything but CONNECT is plain HTTP, which is read again in full.
+        let plain =
+            first(b"GET http://example.com:8080/a?b=1 HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                .unwrap();
+        assert!(plain.connect.is_none() && plain.login.is_none());
+        for head in [
+            &b"CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n"[..],
+            b"CONNECT [::1]:443 HTTP/1.1\r\n\r\n",
+            b"CONNECT 2130706433:443 HTTP/1.1\r\n\r\n",
+            b"CONNECT localhost:443 HTTP/1.1\r\n\r\n",
+            b"CONNECT example.com\0.allowed.com:443 HTTP/1.1\r\n\r\n",
+            b"CONNECT example.com:0 HTTP/1.1\r\n\r\n",
+            b"CONNECT example.com:443 HTTP/2\r\n\r\n",
+            b"GET http://example.com/ HTTP/2\r\n\r\n",
+            b"GET  http://example.com/ HTTP/1.1\r\n\r\n",
+        ] {
+            assert!(first(head).is_none(), "{:?}", String::from_utf8_lossy(head));
+        }
+
+        let named = |uri: &str| plain_target(&uri.parse().unwrap());
+        assert_eq!(
+            named("http://Example.COM/a?b=1"),
+            Some(("example.com".into(), 80))
+        );
+        assert_eq!(
+            named("http://example.com:8080/"),
+            Some(("example.com".into(), 8080))
+        );
+        for uri in [
+            "/relative",
+            "https://example.com/",
+            "http://user@example.com/",
+            "http://user:pw@example.com/",
+            "http://127.0.0.1/",
+            "http://localhost/",
+            "http://[::1]/",
+            "http://example.com:0/",
+            "ftp://example.com/",
+        ] {
+            assert_eq!(named(uri), None, "{uri}");
+        }
+    }
+
+    #[test]
+    fn stand_ins_are_replaced_across_chunk_boundaries_and_only_when_complete() {
+        let fake = stand_in(60).unwrap();
+        assert_eq!(fake.len(), 60);
+        assert_eq!(stand_in(4).unwrap().len(), STAND_IN_PREFIX.len() + 32);
+        assert_ne!(fake, stand_in(60).unwrap());
+        let pairs = vec![(fake.clone().into_bytes(), b"real-secret".to_vec())];
+        let body =
+            format!("{{\"token\":\"{fake}\",\"again\":\"{fake}\",\"near\":\"fake_value_x\"}}");
+        let expected = body.replace(&fake, "real-secret").into_bytes();
+        assert_eq!(replace_all(body.as_bytes(), &pairs), expected);
+        // Every split point, including inside a stand-in.
+        for cut in 0..=body.len() {
+            let (mut out, held) = substitute(&body.as_bytes()[..cut], &pairs, false);
+            assert!(held.len() < fake.len());
+            let mut tail = held;
+            tail.extend_from_slice(&body.as_bytes()[cut..]);
+            let (rest, held) = substitute(&tail, &pairs, true);
+            assert!(held.is_empty());
+            out.extend(rest);
+            assert_eq!(out, expected, "split at {cut}");
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_grpc_message_is_found_however_the_stream_is_cut() {
+        let mut stream = Vec::new();
+        let mut ends = Vec::new();
+        for length in [0u32, 1, 7, 300, 0, 70_000] {
+            stream.push(0);
+            stream.extend_from_slice(&length.to_be_bytes());
+            stream.extend(std::iter::repeat_n(0xAB, length as usize));
+            ends.push(stream.len());
+        }
+        for size in [1, 2, 3, 4, 5, 6, 64, 4096, stream.len()] {
+            let mut framing = Framing::default();
+            let mut at = 0;
+            for piece in stream.chunks(size) {
+                at += piece.len();
+                assert_eq!(framing.ends_with(piece), ends.contains(&at), "{size} {at}");
+            }
+        }
+        // An empty piece changes nothing.
+        let mut framing = Framing::default();
+        assert!(framing.ends_with(b""));
+        assert!(!framing.ends_with(&[0, 0, 0]));
+        assert!(!framing.ends_with(b""));
+    }
+
+    #[test]
+    fn the_proxys_own_answer_to_a_grpc_call_is_a_status_and_a_message() {
+        let kind = HeaderValue::from_static("application/grpc+proto");
+        let said = text(
+            StatusCode::FORBIDDEN,
+            "wicket: api.example.com allows only GET, 100% \u{e9}\n".into(),
+        );
+        let Some(Own(reason)) = said.extensions().get::<Own>().cloned() else {
+            panic!("the reason was not kept");
+        };
+        let answer = grpc_answer(kind, said.status(), &reason);
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert_eq!(
+            answer.headers()[header::CONTENT_TYPE],
+            "application/grpc+proto"
+        );
+        assert_eq!(answer.headers()["grpc-status"], "7");
+        // Percent-encoded, as the protocol has it.
+        assert_eq!(
+            answer.headers()["grpc-message"],
+            "wicket: api.example.com allows only GET, 100%25 %C3%A9"
+        );
+        // Nothing follows the headers, which is how a call ends early.
+        assert!(HttpBody::is_end_stream(answer.body()));
+        for (status, code) in [
+            (StatusCode::BAD_GATEWAY, "14"),
+            (StatusCode::PROXY_AUTHENTICATION_REQUIRED, "16"),
+            (StatusCode::MISDIRECTED_REQUEST, "7"),
+            (StatusCode::BAD_REQUEST, "13"),
+        ] {
+            let answer = grpc_answer(HeaderValue::from_static("application/grpc"), status, "");
+            assert_eq!(answer.headers()["grpc-status"], code, "{status}");
+        }
+        assert!(grpc(answer.headers()));
+        assert!(!grpc(said.headers()));
+    }
+
+    #[test]
+    fn the_authority_issues_a_short_lived_certificate_for_the_tunnel_host() {
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(19_782), (2024, 2, 29));
+        assert_eq!(civil(20_423), (2025, 12, 1));
+        let authority = Authority::new().unwrap();
+        assert!(
+            authority
+                .certificate
+                .pem()
+                .starts_with("-----BEGIN CERTIFICATE-----")
+        );
+        let first = authority.server("api.example.com", false).unwrap();
+        assert!(Arc::ptr_eq(
+            &first,
+            &authority.server("api.example.com", false).unwrap()
+        ));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &authority.server("other.example.com", false).unwrap()
+        ));
+        assert_eq!(first.alpn_protocols, [b"http/1.1".to_vec()]);
+    }
+
+    // A proxy with nothing allowed, for a test to add to.
+    fn bare(network: Network) -> Proxy {
+        Proxy {
+            allow: Vec::new(),
+            policies: Vec::new(),
+            secrets: Vec::new(),
+            signers: Vec::new(),
+            issuers: Vec::new(),
+            issued: capture::Issued::default(),
+            authority: None,
+            network: Arc::new(network),
+            tally: Tally::default(),
+            secret: "run-secret".into(),
+            report: Arc::new(|_| {}),
+            upgrades: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+
+    // What a client that was told the run's secret sends with each request.
+    fn login() -> String {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            STANDARD.encode("wicket:run-secret")
+        )
+    }
+
+    #[test]
+    fn inspection_covers_the_hosts_the_proxy_acts_for_and_no_others() {
+        let hosts = |names: &[&str]| -> Vec<Rule> {
+            names.iter().map(|name| rule(name).unwrap()).collect()
+        };
+        let issuer = capture::Issuer::new(
+            rule("login.example.com").unwrap(),
+            &[],
+            &[],
+            hosts(&["tokens.example.com"]),
+        )
+        .unwrap();
+        let proxy = Proxy {
+            allow: hosts(&["open.example.com", "api.example.com"]),
+            policies: vec![Policy::read_only(rule("*.registry.example.org").unwrap())],
+            secrets: vec![Secret {
+                name: "TOKEN".into(),
+                stand_in: "fake_value_a".into(),
+                real: Credential::fixed("TOKEN", "real".to_owned()),
+                hosts: hosts(&["api.example.com"]),
+            }],
+            issuers: vec![issuer],
+            ..bare(Network::public())
+        };
+        assert!(proxy.permitted("open.example.com", 443, 443));
+        assert!(proxy.permitted("a.registry.example.org", 443, 443));
+        assert!(!proxy.permitted("registry.example.org", 443, 443));
+        assert!(!proxy.inspected("open.example.com", 443));
+        assert!(proxy.inspected("api.example.com", 443));
+        assert!(proxy.inspected("a.registry.example.org", 443));
+        // An issuer, and the hosts that take its tokens.
+        assert!(proxy.inspected("login.example.com", 443));
+        assert!(proxy.inspected("tokens.example.com", 443));
+        assert!(
+            proxy
+                .issuer("login.example.com", 443, "/oauth/token")
+                .is_some()
+        );
+        assert!(
+            proxy
+                .issuer("tokens.example.com", 443, "/oauth/token")
+                .is_none()
+        );
+        assert!(
+            proxy
+                .policy("a.registry.example.org", 443, 443)
+                .is_some_and(|p| p.read_only)
+        );
+        assert!(proxy.policy("api.example.com", 443, 443).is_none());
+        assert_eq!(proxy.pairs("api.example.com", 443).len(), 1);
+        // A stand-in sent to another permitted host is not replaced there.
+        assert!(proxy.pairs("open.example.com", 443).is_empty());
+        assert!(proxy.pairs("api.example.com", 8443).is_empty());
+        // Only who was told the run's secret is a client of this proxy.
+        let presented = login();
+        let value = presented.trim_end().split_once(": ").unwrap().1;
+        assert!(proxy.knows(Some(value.as_bytes())));
+        for other in [
+            None,
+            Some(&b""[..]),
+            Some(b"Basic d2lja2V0Og=="),
+            Some(b"Bearer run-secret"),
+        ] {
+            assert!(!proxy.knows(other), "{other:?}");
+        }
+    }
+
+    // An upstream on plain HTTP: answers every request it is sent and
+    // returns all it received on one connection.
+    async fn plain_upstream(listener: TcpListener) -> Vec<u8> {
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let mut seen: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut answered = 0;
+        loop {
+            match timeout(Duration::from_millis(1200), peer.read(&mut chunk)).await {
+                Ok(Ok(n)) if n > 0 => seen.extend_from_slice(&chunk[..n]),
+                _ => break,
+            }
+            let heads = seen.windows(4).filter(|w| w == b"\r\n\r\n").count();
+            while answered < heads {
+                answered += 1;
+                peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await
+                    .unwrap();
+            }
+        }
+        seen
+    }
+
+    // Everything the proxy answers to `requests`, sent in turn on one
+    // connection, as a client that keeps its connection does.
+    async fn bytes_through_proxy(proxy: Arc<Proxy>, requests: &[&[u8]]) -> Vec<u8> {
+        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = front.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (client, _) = front.accept().await.unwrap();
+            serve(client, proxy).await;
+        });
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let mut reply = Vec::new();
+        let mut chunk = [0u8; 4096];
+        for request in requests {
+            if client.write_all(request).await.is_err() {
+                break;
+            }
+            while let Ok(Ok(n)) = timeout(Duration::from_millis(250), client.read(&mut chunk)).await
+            {
+                if n == 0 {
+                    break;
+                }
+                reply.extend_from_slice(&chunk[..n]);
+            }
+        }
+        reply
+    }
+
+    async fn through_proxy(proxy: Arc<Proxy>, requests: &[&[u8]]) -> String {
+        String::from_utf8_lossy(&bytes_through_proxy(proxy, requests).await).into_owned()
+    }
+
+    fn statuses(reply: &str) -> Vec<&str> {
+        reply
+            .split("HTTP/1.1 ")
+            .skip(1)
+            .map(|rest| &rest[..3])
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn every_plain_request_is_checked_by_itself() {
+        let pinned = |upstream: SocketAddr| {
+            Network::new(&wicket_net::Settings {
+                resolve: ["open.example.org", "registry.example.org"]
+                    .map(|host| (host.to_owned(), upstream.to_string()))
+                    .into(),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let proxy_for = |upstream: SocketAddr| {
+            Arc::new(Proxy {
+                allow: vec![rule("open.example.org").unwrap()],
+                policies: vec![Policy::read_only(rule("registry.example.org").unwrap())],
+                ..bare(pinned(upstream))
+            })
+        };
+        let login = login();
+        let get =
+            |host: &str| format!("GET http://{host}/pkg HTTP/1.1\r\nHost: {host}\r\n{login}\r\n");
+        let post = |host: &str| {
+            format!(
+                "POST http://{host}/publish HTTP/1.1\r\nHost: {host}\r\n{login}Content-Length: 4\r\n\r\nevil"
+            )
+        };
+
+        // On a read-only host a read passes and a write does not, whether it
+        // comes pipelined with the read or after its answer. The run's
+        // secret stops at the proxy.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = proxy_for(listener.local_addr().unwrap());
+        let upstream = tokio::spawn(plain_upstream(listener));
+        let host = "registry.example.org";
+        let pipelined = format!("{}{}", get(host), post(host));
+        let (write, read) = (post(host), get(host));
+        let requests = [pipelined.as_bytes(), write.as_bytes(), read.as_bytes()];
+        let reply = through_proxy(proxy, &requests).await;
+        assert_eq!(statuses(&reply), ["200", "403", "403", "200"], "{reply}");
+        let seen = String::from_utf8(upstream.await.unwrap()).unwrap();
+        assert_eq!(seen.matches("GET /pkg HTTP/1.1\r\n").count(), 2, "{seen}");
+        assert!(!seen.contains("POST") && !seen.contains("evil"), "{seen}");
+        assert!(
+            !seen.to_lowercase().contains("proxy-authorization"),
+            "{seen}"
+        );
+
+        // A request for another host on the same connection is another
+        // request: checked by name, and never sent to the first one's server.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = proxy_for(listener.local_addr().unwrap());
+        let upstream = tokio::spawn(plain_upstream(listener));
+        let requests = [
+            get("open.example.org"),
+            get("elsewhere.example.org"),
+            post("open.example.org"),
+        ];
+        let requests: Vec<&[u8]> = requests.iter().map(String::as_bytes).collect();
+        let reply = through_proxy(proxy.clone(), &requests).await;
+        assert_eq!(statuses(&reply), ["200", "403", "200"], "{reply}");
+        assert!(reply.contains("egress to elsewhere.example.org:80 is not in allow_domains"));
+        let seen = String::from_utf8(upstream.await.unwrap()).unwrap();
+        assert!(
+            !seen.contains("elsewhere") && seen.ends_with("evil"),
+            "{seen}"
+        );
+        assert_eq!(proxy.tally.allowed.load(Relaxed), 2);
+
+        // Without the run's secret there is no proxy, whatever is asked, and
+        // a protocol switch is not relayed in the clear.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        for (request, status) in [
+            ("GET http://open.example.org/ HTTP/1.1\r\nHost: open.example.org\r\n\r\n".to_owned(), "407"),
+            ("CONNECT open.example.org:443 HTTP/1.1\r\nHost: open.example.org:443\r\n\r\n".to_owned(), "407"),
+            (
+                "CONNECT open.example.org:443 HTTP/1.1\r\nProxy-Authorization: Basic d2lja2V0Ondyb25n\r\n\r\n"
+                    .to_owned(),
+                "407",
+            ),
+            (
+                format!(
+                    "GET http://open.example.org/ HTTP/1.1\r\nHost: open.example.org\r\n{login}Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                ),
+                "501",
+            ),
+            (format!("GET /relative HTTP/1.1\r\nHost: open.example.org\r\n{login}\r\n"), "400"),
+            (format!("CONNECT elsewhere.example.org:443 HTTP/1.1\r\n{login}\r\n"), "403"),
+        ] {
+            let reply = through_proxy(proxy_for(address), &[request.as_bytes()]).await;
+            assert_eq!(statuses(&reply), [status], "{request:?}: {reply}");
+            assert!(
+                timeout(Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err(),
+                "the upstream was contacted for {request:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn through_a_forward_proxy_each_plain_request_still_passes_the_name_check() {
+        // The organisation's proxy would fetch anything it is asked for, so
+        // nothing may reach it that this proxy has not read.
+        let parent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let network = Network::new(&wicket_net::Settings {
+            upstream_proxy: Some(parent.local_addr().unwrap().to_string()),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_proxy_login(Arc::new(|| Some("alice:s3cret".into())));
+        let proxy = Arc::new(Proxy {
+            allow: vec![rule("open.example.org").unwrap()],
+            ..bare(network)
+        });
+        let seen = tokio::spawn(plain_upstream(parent));
+        let login = login();
+        let requests = [
+            format!(
+                "GET http://open.example.org/a HTTP/1.1\r\nHost: open.example.org\r\n{login}\r\n"
+            ),
+            format!(
+                "GET http://evil.example.net/b HTTP/1.1\r\nHost: evil.example.net\r\n{login}\r\n"
+            ),
+            format!(
+                "CONNECT evil.example.net:443 HTTP/1.1\r\nHost: evil.example.net:443\r\n{login}\r\n"
+            ),
+            format!(
+                "GET http://open.example.org/c HTTP/1.1\r\nHost: open.example.org\r\n{login}\r\n"
+            ),
+        ];
+        let requests: Vec<&[u8]> = requests.iter().map(String::as_bytes).collect();
+        let reply = through_proxy(proxy, &requests).await;
+        assert_eq!(statuses(&reply), ["200", "403", "405", "200"], "{reply}");
+        let seen = String::from_utf8(seen.await.unwrap()).unwrap();
+        // Absolute form, with the organisation's login and not the run's.
+        assert_eq!(
+            seen.matches("GET http://open.example.org/").count(),
+            2,
+            "{seen}"
+        );
+        assert_eq!(
+            seen.matches("proxy-authorization: Basic YWxpY2U6czNjcmV0")
+                .count(),
+            2,
+            "{seen}"
+        );
+        assert!(
+            !seen.contains("evil") && !seen.contains("CONNECT"),
+            "{seen}"
+        );
+        assert!(!seen.contains("d2lja2V0"), "{seen}");
+    }
+
+    #[tokio::test]
+    async fn a_socks_client_signs_in_with_the_runs_secret() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let network = Network::new(&wicket_net::Settings {
+            resolve: [(
+                "open.example.org".to_owned(),
+                upstream.local_addr().unwrap().to_string(),
+            )]
+            .into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let proxy = Arc::new(Proxy {
+            allow: vec![rule("open.example.org:22").unwrap()],
+            ..bare(network)
+        });
+        let connect = b"\x05\x01\x00\x03\x10open.example.org\x00\x16";
+        let signed_in = |password: &str| {
+            let mut bytes = b"\x05\x01\x02\x01\x06wicket".to_vec();
+            bytes.push(password.len() as u8);
+            bytes.extend_from_slice(password.as_bytes());
+            bytes
+        };
+        // No sign-in on offer, and a wrong password.
+        let reply = bytes_through_proxy(proxy.clone(), &[b"\x05\x01\x00", connect]).await;
+        assert_eq!(reply, b"\x05\xff");
+        let reply = bytes_through_proxy(proxy.clone(), &[&signed_in("guess"), connect]).await;
+        assert_eq!(reply, b"\x05\x02\x01\x01");
+        assert!(
+            timeout(Duration::from_millis(100), upstream.accept())
+                .await
+                .is_err()
+        );
+        // The run's secret opens a tunnel to an allowed name.
+        let echo = tokio::spawn(async move {
+            let (mut peer, _) = upstream.accept().await.unwrap();
+            peer.write_all(b"SSH-2.0-test\r\n").await.unwrap();
+        });
+        let reply = bytes_through_proxy(proxy, &[&signed_in("run-secret"), connect]).await;
+        assert!(reply.starts_with(b"\x05\x02\x01\x00\x05\x00"), "{reply:?}");
+        assert!(reply.ends_with(b"SSH-2.0-test\r\n"), "{reply:?}");
+        echo.await.unwrap();
+    }
+
+    #[test]
+    fn a_destination_named_with_its_port_gets_a_socket_and_a_pattern_or_an_opened_host_does_not() {
+        let allow: BTreeSet<String> = [
+            "git.example.org:22",
+            "api.example.org:8443",
+            "api.example.org",
+            "*.example.net:22",
+            "plain.example.org",
+        ]
+        .map(String::from)
+        .into();
+        assert_eq!(
+            socket_destinations(&allow),
+            [
+                ("api.example.org".to_owned(), 8443),
+                ("git.example.org".to_owned(), 22)
+            ]
+        );
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let egress = Egress::start(Config {
+            allow: &allow,
+            read_only: &["api.example.org:8443".to_owned()].into(),
+            rules: &BTreeMap::new(),
+            credentials: &BTreeMap::new(),
+            aws: None,
+            tokens: &BTreeMap::new(),
+            network: Arc::new(Network::public()),
+            keyring: &Keyring::new(BTreeMap::new()),
+            scratch: dir.path(),
+            report: Arc::new(|_| {}),
+        })
+        .unwrap();
+        // The proxy opens the TLS of the read-only host, so it has no raw way in.
+        let names: Vec<_> = egress
+            .sockets()
+            .iter()
+            .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["git.example.org:22"]);
+        let ssh = egress
+            .environment()
+            .into_iter()
+            .find_map(|entry| {
+                entry
+                    .into_string()
+                    .ok()?
+                    .strip_prefix("GIT_SSH_COMMAND=")
+                    .map(str::to_owned)
+            })
+            .unwrap();
+        let directory = egress.sockets()[0].parent().unwrap().display().to_string();
+        assert!(
+            ssh.ends_with(&format!(
+                "-o ProxyCommand='/usr/bin/nc -U {directory}/%h:%p'"
+            )),
+            "{ssh}"
+        );
+        // A client of the port finds its login in the address it is given.
+        let proxy = egress
+            .environment()
+            .into_iter()
+            .find_map(|entry| {
+                entry
+                    .into_string()
+                    .ok()?
+                    .strip_prefix("HTTPS_PROXY=")
+                    .map(str::to_owned)
+            })
+            .unwrap();
+        assert!(
+            proxy.starts_with("http://wicket:")
+                && proxy.ends_with(&format!("@127.0.0.1:{}", egress.port))
+        );
+        egress.stop();
+    }
+
+    #[tokio::test]
+    async fn a_socket_gives_a_stream_to_its_own_destination() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let network = Network::new(&wicket_net::Settings {
+            resolve: [(
+                "git.example.org".to_owned(),
+                upstream.local_addr().unwrap().to_string(),
+            )]
+            .into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let proxy = Arc::new(bare(network));
+        let (mut near, far) = tokio::net::UnixStream::pair().unwrap();
+        let served = tokio::spawn(raw_tunnel(far, "git.example.org".into(), 22, proxy.clone()));
+        let (mut peer, _) = upstream.accept().await.unwrap();
+        peer.write_all(b"SSH-2.0-test\r\n").await.unwrap();
+        near.write_all(b"SSH-2.0-client\r\n").await.unwrap();
+        let mut said = [0u8; 14];
+        near.read_exact(&mut said).await.unwrap();
+        assert_eq!(&said, b"SSH-2.0-test\r\n");
+        let mut heard = [0u8; 16];
+        peer.read_exact(&mut heard).await.unwrap();
+        assert_eq!(&heard, b"SSH-2.0-client\r\n");
+        drop((near, peer));
+        served.await.unwrap();
+        assert_eq!(proxy.tally.allowed.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn a_stand_in_inside_basic_authorization_is_replaced_and_re_encoded() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let pairs = vec![(b"fake_value_0123".to_vec(), b"real token".to_vec())];
+        let header = |pair: &str| format!("Basic {}", STANDARD.encode(pair)).into_bytes();
+        assert_eq!(
+            basic(&header("dev:fake_value_0123"), &pairs).unwrap(),
+            header("dev:real token")
+        );
+        assert_eq!(
+            basic(b"basic ZGV2OmZha2VfdmFsdWVfMDEyMw==", &pairs).unwrap(),
+            header("dev:real token")
+        );
+        // Nothing to change, another scheme, or not base64 at all.
+        assert!(basic(&header("dev:other"), &pairs).is_none());
+        assert!(basic(b"Bearer fake_value_0123", &pairs).is_none());
+        assert!(basic(b"Basic not base64!", &pairs).is_none());
+        // In a request's headers both spellings are handled, and the real
+        // value is marked so that it is never logged.
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_bytes(&header("dev:fake_value_0123")).unwrap(),
+        );
+        headers.insert("x-api-key", HeaderValue::from_static("fake_value_0123"));
+        headers.insert("x-other", HeaderValue::from_static("untouched"));
+        substitute_headers(&mut headers, &pairs);
+        assert_eq!(
+            headers[header::AUTHORIZATION].as_bytes(),
+            header("dev:real token")
+        );
+        assert_eq!(headers["x-api-key"], "real token");
+        assert!(
+            headers[header::AUTHORIZATION].is_sensitive() && headers["x-api-key"].is_sensitive()
+        );
+        assert!(headers["x-other"] == "untouched" && !headers["x-other"].is_sensitive());
+        // The same in reverse hides a real value a host sends back.
+        let mask = vec![(b"real token".to_vec(), b"fake_value_0123".to_vec())];
+        substitute_headers(&mut headers, &mask);
+        assert_eq!(headers["x-api-key"], "fake_value_0123");
+        assert_eq!(
+            headers[header::AUTHORIZATION].as_bytes(),
+            header("dev:fake_value_0123")
+        );
+    }
+
+    #[test]
+    fn a_stand_in_in_the_query_becomes_one_encoded_value() {
+        let pairs = vec![(
+            b"fake_value_0123".to_vec(),
+            b"k&y+with/odd=chars %".to_vec(),
+        )];
+        let uri: hyper::Uri = "https://api.example.com/v1/items?api_key=fake_value_0123&page=2"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            upstream_target(&uri, &pairs).to_string(),
+            "/v1/items?api_key=k%26y%2Bwith%2Fodd%3Dchars%20%25&page=2"
+        );
+        // The path is no place for a credential, and a request without one
+        // is sent as it came.
+        for unchanged in ["/v1/fake_value_0123?page=2", "/v1", "/v1?page=2"] {
+            let uri: hyper::Uri = unchanged.parse().unwrap();
+            assert_eq!(upstream_target(&uri, &pairs).to_string(), unchanged);
+        }
+        assert_eq!(percent_encode(b"a-b._~c"), b"a-b._~c");
+        // A plain request keeps its absolute form for a forward proxy.
+        let plain: hyper::Uri = "http://open.example.org/a?b=1".parse().unwrap();
+        assert_eq!(
+            absolute_target(&plain, "http", "open.example.org", 80).to_string(),
+            "http://open.example.org/a?b=1"
+        );
+        assert_eq!(
+            absolute_target(&plain, "http", "open.example.org", 8080).to_string(),
+            "http://open.example.org:8080/a?b=1"
+        );
+    }
+}

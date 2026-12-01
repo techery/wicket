@@ -136,6 +136,8 @@ pub struct Plan {
     pins: Vec<Pin>,
     cache: PathBuf,
     seed: PathBuf,
+    // How this machine reaches the registry.
+    network: std::sync::Arc<wicket_net::Network>,
 }
 impl Plan {
     pub fn new(home: &Path, plan: &config::Effective, bin: &Path) -> Result<Self> {
@@ -153,7 +155,12 @@ impl Plan {
         let seed = cache
             .join("seeds")
             .join(crate::hex::encode(digest(&SHA512, &key)));
-        Ok(Self { pins, cache, seed })
+        Ok(Self {
+            pins,
+            cache,
+            seed,
+            network: crate::brokers::Base::of(plan)?.network,
+        })
     }
     pub fn prepare(&self, scratch: &Path, pm: &Path, online: bool) -> Result<()> {
         let base = self.cache.parent().context("cache root")?;
@@ -177,7 +184,7 @@ impl Plan {
                 .tempdir_in("/private/tmp")?;
             self.synthetic_project(work.path())?;
             let cache = self.cache.clone();
-            mirror::bootstrap(&self.pins, cache, |port, prefix| {
+            mirror::bootstrap(&self.pins, cache, self.network.clone(), |port, prefix| {
                 hydrate(work.path(), pm, port, prefix)
             })?;
             storage::publish_dir(&self.seed, |stage| {
