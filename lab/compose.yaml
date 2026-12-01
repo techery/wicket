@@ -1,0 +1,263 @@
+# A company network in miniature. Services live on `corp`, which has no route
+# out and publishes nothing. The host reaches them the two ways a developer
+# machine does: through the forward proxy, or through a forwarded port.
+name: wicket-lab
+
+networks:
+  corp:
+    internal: true
+  edge: {}
+
+x-python: &python
+  image: python:3.12-slim
+  stop_grace_period: 1s
+
+services:
+  # The organisation's forward proxy: authenticated, tunnels only TLS ports,
+  # and resolves internal names itself.
+  proxy:
+    image: ubuntu/squid:latest
+    networks: [corp, edge]
+    ports: ["127.0.0.1::3128"]
+    volumes:
+      - ./squid/squid.conf:/etc/squid/squid.conf:ro
+      - ./.state/squid-passwd:/etc/squid/passwd:ro
+    stop_grace_period: 2s
+    healthcheck:
+      test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/3128"]
+      interval: 1s
+      retries: 30
+
+  # Stands for `ssh -L` or `kubectl port-forward`: one internal service on a
+  # loopback port of the developer's machine.
+  forward:
+    <<: *python
+    networks: [corp, edge]
+    ports:
+      - "127.0.0.1::8443"
+      - "127.0.0.1::8444"
+      - "127.0.0.1::5432"
+      - "127.0.0.1::6379"
+      - "127.0.0.1::6380"
+      - "127.0.0.1::8200"
+      - "127.0.0.1::8445"
+      - "127.0.0.1::8446"
+      - "127.0.0.1::8447"
+      - "127.0.0.1::8022"
+    volumes: ["./mock:/lab:ro"]
+    command:
+      - python
+      - /lab/forward.py
+      - 8443=git.corp.test:443
+      - 8444=api.corp.test:443
+      - 5432=db.corp.test:5432
+      - 6379=cache.corp.test:6379
+      - 6380=cache.corp.test:6380
+      - 8200=vault.corp.test:8200
+      - 8445=s3.corp.test:443
+      - 8446=login.corp.test:443
+      - 8447=etcd.corp.test:443
+      - 8022=git.corp.test:22
+
+  # Git hosting with an HTTP API and personal access tokens.
+  git:
+    image: gitea/gitea:1
+    networks:
+      corp:
+        aliases: [git.corp.test]
+    environment:
+      GITEA__database__DB_TYPE: sqlite3
+      GITEA__security__INSTALL_LOCK: "true"
+      GITEA__server__PROTOCOL: https
+      GITEA__server__HTTP_PORT: "443"
+      GITEA__server__DOMAIN: git.corp.test
+      GITEA__server__ROOT_URL: https://git.corp.test/
+      GITEA__server__CERT_FILE: /pki/git.crt
+      GITEA__server__KEY_FILE: /pki/git.key
+      GITEA__server__DISABLE_SSH: "true"
+      GITEA__service__DISABLE_REGISTRATION: "true"
+      GITEA__log__LEVEL: Warn
+    volumes: ["./.state/pki:/pki:ro"]
+    stop_grace_period: 2s
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --no-check-certificate -O /dev/null https://127.0.0.1/api/healthz"]
+      interval: 1s
+      retries: 60
+
+  # A plain HTTP API for the mechanics no real product adds anything to: it
+  # reports what it received, so a test can see what left the sandbox.
+  api:
+    <<: *python
+    networks:
+      corp:
+        aliases: [api.corp.test]
+    volumes: ["./mock:/lab:ro", "./.state/pki:/pki:ro"]
+    command: ["python", "/lab/api.py"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 443), 1)"]
+      interval: 1s
+      retries: 30
+
+  # The same API behind mutual TLS: it serves only callers that present a
+  # certificate from the lab authority.
+  mtls:
+    <<: *python
+    networks:
+      corp:
+        aliases: [mtls.corp.test]
+    environment:
+      CERT_NAME: mtls
+      REQUIRE_CLIENT_CERT: "1"
+    volumes: ["./mock:/lab:ro", "./.state/pki:/pki:ro"]
+    command: ["python", "/lab/api.py"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 443), 1)"]
+      interval: 1s
+      retries: 30
+
+  # The same API as a token issuer: it hands out tokens to a client that
+  # knows the client secret.
+  login:
+    <<: *python
+    networks:
+      corp:
+        aliases: [login.corp.test]
+    env_file: [./.state/lab.env]
+    environment:
+      CERT_NAME: login
+    volumes: ["./mock:/lab:ro", "./.state/pki:/pki:ro"]
+    command: ["python", "/lab/api.py"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 443), 1)"]
+      interval: 1s
+      retries: 30
+
+  # PostgreSQL with password (SCRAM) logins and TLS. Profile `data`.
+  db:
+    image: postgres:18.1-bookworm
+    profiles: [data]
+    networks:
+      corp:
+        aliases: [db.corp.test]
+    env_file: [./.state/lab.env]
+    volumes:
+      - ./.state/pki:/pki:ro
+      - ./db/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    # The server insists on a private key that only it can read.
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        cp /pki/db.crt /pki/db.key /tmp/ && chown postgres /tmp/db.crt /tmp/db.key &&
+        chmod 600 /tmp/db.key && exec docker-entrypoint.sh postgres
+        -c ssl=on -c ssl_cert_file=/tmp/db.crt -c ssl_key_file=/tmp/db.key
+        -c ssl_ca_file=/pki/ca.pem
+    stop_grace_period: 2s
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "app", "-d", "appdb"]
+      interval: 1s
+      retries: 60
+
+  # Redis with access-control users, in the clear on 6379 and with TLS on
+  # 6380. The default user is switched off. Profile `data`.
+  cache:
+    image: redis:7.2.4
+    profiles: [data]
+    networks:
+      corp:
+        aliases: [cache.corp.test]
+    env_file: [./.state/lab.env]
+    volumes:
+      - ./.state/pki:/pki:ro
+      - ./.state/redis.acl:/etc/redis/users.acl:ro
+    command:
+      - redis-server
+      - --aclfile
+      - /etc/redis/users.acl
+      - --tls-port
+      - "6380"
+      - --tls-cert-file
+      - /pki/cache.crt
+      - --tls-key-file
+      - /pki/cache.key
+      - --tls-ca-cert-file
+      - /pki/ca.pem
+      - --tls-auth-clients
+      - "no"
+      - --save
+      - ""
+    stop_grace_period: 1s
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning --user app --pass \"$$LAB_CACHE_PASSWORD\" ping | grep -q PONG"]
+      interval: 1s
+      retries: 30
+
+  # A key-value store whose API is gRPC over TLS. It has accounts and roles,
+  # and a call carries its token as metadata. Profile `data`. No health
+  # check here: once accounts exist every call of the store's client needs a
+  # login, and the image holds nothing else to ask with. `lab.py` waits for
+  # the store over HTTP.
+  etcd:
+    image: quay.io/coreos/etcd:v3.6.17
+    profiles: [data]
+    networks:
+      corp:
+        aliases: [etcd.corp.test]
+    volumes: ["./.state/pki:/pki:ro"]
+    command:
+      - etcd
+      - --name=lab
+      - --data-dir=/tmp/etcd
+      - --listen-client-urls=https://0.0.0.0:443
+      - --advertise-client-urls=https://etcd.corp.test:443
+      - --cert-file=/pki/etcd.crt
+      - --key-file=/pki/etcd.key
+      # A token outlives any scenario that holds one.
+      - --auth-token-ttl=3600
+    stop_grace_period: 2s
+
+  # A secrets manager: where credentials live outside any project. Dev mode,
+  # in memory. Profile `data`.
+  vault:
+    image: hashicorp/vault:latest
+    profiles: [data]
+    networks:
+      corp:
+        aliases: [vault.corp.test]
+    env_file: [./.state/lab.env]
+    environment:
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+      SKIP_SETCAP: "true"
+    cap_add: [IPC_LOCK]
+    stop_grace_period: 1s
+    healthcheck:
+      test: ["CMD", "vault", "status", "-address=http://127.0.0.1:8200"]
+      interval: 1s
+      retries: 30
+
+  # An S3-compatible object store. It checks AWS signatures, so a client's
+  # credential is a key it signs with, not a token it sends. Profile `data`.
+  s3:
+    image: chrislusf/seaweedfs:4.55
+    profiles: [data]
+    networks:
+      corp:
+        aliases: [s3.corp.test]
+    volumes:
+      - ./.state/pki:/pki:ro
+      - ./.state/s3.json:/etc/seaweedfs/s3.json:ro
+    command:
+      - server
+      - -dir=/data
+      - -master.volumeSizeLimitMB=64
+      - -volume.max=8
+      - -s3
+      - -s3.config=/etc/seaweedfs/s3.json
+      - -s3.port.https=443
+      - -s3.cert.file=/pki/s3.crt
+      - -s3.key.file=/pki/s3.key
+    stop_grace_period: 2s
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "443"]
+      interval: 1s
+      retries: 60
