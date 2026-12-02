@@ -43,7 +43,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
     task::{Context, Poll},
@@ -65,12 +65,20 @@ use tokio_rustls::{
 use wicket_net::{HostRule as Rule, Network, canonical_host as canonical, permitted};
 
 mod capture;
+mod edits;
+mod lists;
 mod policy;
+mod shape;
 mod sigv4;
 #[cfg(feature = "websocket")]
 mod upgrade;
+pub use edits::HeaderEdits;
+use lists::Lists;
+pub use lists::{Answer, Ask, valid_deny_entry};
 use policy::Policy;
 pub use policy::valid_request_rule;
+pub use shape::Mask;
+use shape::Shape;
 pub use wicket_keyring::{AwsKeys, Credential, Keyring, Program};
 
 const HEAD_LIMIT: usize = 16 * 1024;
@@ -154,12 +162,15 @@ fn plain_target(uri: &hyper::Uri) -> Option<(String, u16)> {
 
 // ---- masked credentials -------------------------------------------------
 
-// The command holds `stand_in`. The real value exists only in this process
-// and is written only into requests for the credential's own hosts, so a
-// stand-in sent anywhere else arrives as the useless stand-in.
+// The command holds `shown`: a stand-in for the value, or the value with a
+// stand-in for each secret part of it. The real value exists only in this
+// process and is written only into requests for the credential's own hosts,
+// so a stand-in sent anywhere else arrives as the useless stand-in.
 struct Secret {
     name: String,
-    stand_in: String,
+    shown: String,
+    // Which parts of the value are secret.
+    shape: Shape,
     // Asked for at each request, so a renewed value is used at once.
     real: Credential<String>,
     hosts: Vec<Rule>,
@@ -452,9 +463,16 @@ struct Tally {
 }
 
 struct Proxy {
-    allow: Vec<Rule>,
+    // The names the run may and may not reach. Replaced as a whole when the
+    // run's controller sends new ones.
+    lists: RwLock<Arc<Lists>>,
+    // Who is asked about a name no list decides, and what was answered.
+    ask: Option<Ask>,
+    asked: tokio::sync::Mutex<lists::Asked>,
     // Hosts whose requests are limited by method and path.
     policies: Vec<Policy>,
+    // Hosts whose requests and answers have headers set or removed.
+    edits: Vec<edits::Edits>,
     secrets: Vec<Secret>,
     signers: Vec<Signer>,
     // Hosts whose answers hold tokens, and the tokens issued so far.
@@ -489,9 +507,73 @@ impl Proxy {
             .iter()
             .find(|policy| policy.hosts.matches(host, port, default_port))
     }
-    fn permitted(&self, host: &str, port: u16, default_port: u16) -> bool {
-        permitted(&self.allow, host, port, default_port)
+    fn lists(&self) -> Arc<Lists> {
+        match self.lists.read() {
+            Ok(lists) => lists.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+    // Whether the lists the run has now name this host, with nobody asked.
+    fn listed(&self, host: &str, port: u16, default_port: u16) -> Result<(), String> {
+        let name = format!("{host}:{port}");
+        let lists = self.lists();
+        match lists.denied(host, port) {
+            Some("") => return Err(format!("egress to {name} is in deny_domains")),
+            Some(reason) => return Err(format!("egress to {name} is denied: {reason}")),
+            None => {}
+        }
+        if lists.allowed(host, port, default_port)
             || self.policy(host, port, default_port).is_some()
+        {
+            return Ok(());
+        }
+        Err(format!("egress to {name} is not in allow_domains"))
+    }
+    // Whether a connection to this host may be made, and what to say when
+    // not. A refusal comes first and nothing overrides it. A name that no
+    // list decides is asked about, once, where the run has someone to ask.
+    async fn admit(&self, host: &str, port: u16, default_port: u16) -> Result<(), String> {
+        let unlisted = match self.listed(host, port, default_port) {
+            Ok(()) => return Ok(()),
+            Err(said) => said,
+        };
+        let Some(ask) = self.ask.as_ref().filter(|_| {
+            // A refusal is not a question.
+            self.lists().denied(host, port).is_none()
+        }) else {
+            return Err(unlisted);
+        };
+        let name = format!("{host}:{port}");
+        // One question at a time: whoever answers sees them in turn.
+        let mut asked = self.asked.lock().await;
+        let answer = match asked.known(host, port) {
+            Some(answer) => answer.clone(),
+            None if !asked.may_ask() => {
+                return Err(format!(
+                    "egress to {name} was not asked about: this run has asked about too many hosts"
+                ));
+            }
+            None => {
+                let (ask, about) = (ask.clone(), host.to_owned());
+                let answer = tokio::task::spawn_blocking(move || ask(&about, port))
+                    .await
+                    .unwrap_or(Answer::Deny(None));
+                asked.keep(host, port, answer.clone());
+                if answer == Answer::Allow {
+                    self.note(&format!("egress to {name} was allowed when asked"));
+                }
+                answer
+            }
+        };
+        match answer {
+            Answer::Allow => Ok(()),
+            Answer::Deny(why) => Err(match why.as_deref().map(lists::reason) {
+                Some(why) if !why.is_empty() => {
+                    format!("egress to {name} was refused when asked: {why}")
+                }
+                _ => format!("egress to {name} was refused when asked"),
+            }),
+        }
     }
     // Stand-in and real value of everything that may be sent to this host:
     // the profile's credentials as they are now, and tokens issued so far.
@@ -501,17 +583,24 @@ impl Proxy {
             if !permitted(&secret.hosts, host, port, 443) {
                 continue;
             }
+            // Without a pair its stand-in leaves as it is, and the request
+            // fails.
             match secret.real.get() {
-                Ok(real) => pairs.push((
-                    secret.stand_in.clone().into_bytes(),
-                    real.as_bytes().to_vec(),
-                )),
-                // Its stand-in then leaves as it is, and the request fails.
+                Ok(real) => match secret.shape.pairs(&secret.shown, &real) {
+                    Ok(found) => pairs.extend(found),
+                    Err(why) => self.note(&format!("the credential {} {why}", secret.name)),
+                },
                 Err(error) => self.note(&format!("{error:#}")),
             }
         }
         pairs.extend(self.issued.pairs(host, port));
         pairs
+    }
+    // The headers a profile sets or removes for this host.
+    fn edits(&self, host: &str, port: u16, default_port: u16) -> Option<&edits::Edits> {
+        self.edits
+            .iter()
+            .find(|edits| edits.hosts.matches(host, port, default_port))
     }
     fn signer(&self, host: &str, port: u16) -> Option<&Signer> {
         self.signers
@@ -524,11 +613,13 @@ impl Proxy {
             .iter()
             .find(|issuer| issuer.host.matches(host, port, 443) && issuer.answers(path))
     }
-    // Hosts the launcher talks to itself: those with request rules, those
-    // that receive a credential, a signature or an issued token, those that
-    // issue tokens, and those it presents a certificate to.
+    // Hosts the launcher talks to itself: those with request rules or
+    // header edits, those that receive a credential, a signature or an
+    // issued token, those that issue tokens, and those it presents a
+    // certificate to.
     fn inspected(&self, host: &str, port: u16) -> bool {
         self.policy(host, port, 443).is_some()
+            || self.edits(host, port, 443).is_some()
             || self
                 .secrets
                 .iter()
@@ -547,9 +638,6 @@ impl Proxy {
                 (self.report)(line);
             }
         }
-    }
-    fn refusal(&self, name: &str) {
-        self.note(&format!("egress to {name} is not in allow_domains"));
     }
     fn failure(&self, what: &str) {
         self.tally.failed.fetch_add(1, Relaxed);
@@ -940,7 +1028,7 @@ async fn relay(
 }
 
 async fn forward(
-    request: Request<Incoming>,
+    mut request: Request<Incoming>,
     session: Arc<Session>,
 ) -> Result<Response<Outgoing>, Infallible> {
     let proxy = &session.proxy;
@@ -981,13 +1069,9 @@ async fn forward(
                     "wicket: expected CONNECT host:port or an http:// URL naming a host\n".into(),
                 ));
             };
-            if !proxy.permitted(&host, port, 80) {
-                let name = format!("{host}:{port}");
-                proxy.refusal(&name);
-                return Ok(text(
-                    StatusCode::FORBIDDEN,
-                    format!("wicket: egress to {name} is not in allow_domains\n"),
-                ));
+            if let Err(said) = proxy.admit(&host, port, 80).await {
+                proxy.note(&said);
+                return Ok(text(StatusCode::FORBIDDEN, format!("wicket: {said}\n")));
             }
             (host.into(), port, false)
         }
@@ -1015,6 +1099,12 @@ async fn forward(
                 format!("wicket: {host} {reason}\n"),
             ));
         }
+    }
+    // The profile's own headers go in before anything reads the request's,
+    // so a credential one of them names is put in with every other.
+    let edits = proxy.edits(&host, port, default_port);
+    if let Some(edits) = edits {
+        edits.request(request.headers_mut());
     }
     if upgrading {
         if !secure {
@@ -1124,11 +1214,13 @@ async fn forward(
         proxy
             .secrets
             .iter()
-            .filter(|secret| carries(&parts, secret.stand_in.as_bytes()))
             .filter(|secret| {
-                pairs
-                    .iter()
-                    .any(|(stand_in, _)| stand_in == secret.stand_in.as_bytes())
+                secret.shape.stand_ins(&secret.shown).iter().any(|held| {
+                    carries(&parts, held.as_bytes())
+                        && pairs
+                            .iter()
+                            .any(|(stand_in, _)| stand_in == held.as_bytes())
+                })
             })
             .map(|secret| secret.name.clone()),
     );
@@ -1292,6 +1384,9 @@ async fn forward(
     let mut answer = Response::new(());
     *answer.status_mut() = parts.status;
     copy_headers(&parts.headers, answer.headers_mut());
+    if let Some(edits) = edits {
+        edits.answer(answer.headers_mut());
+    }
     let encoded = parts.headers.contains_key(header::CONTENT_ENCODING);
     let bodiless = method == hyper::Method::HEAD
         || parts.status.is_informational()
@@ -1615,11 +1710,20 @@ async fn socks(mut client: TcpStream, proxy: Arc<Proxy>) {
     let Ok(Some((name, port))) = timeout(Duration::from_secs(10), request).await else {
         return;
     };
-    let host = canonical(&name).filter(|host| port > 0 && proxy.permitted(host, port, 443));
-    let Some(host) = host else {
-        proxy.refusal(&format!("{}:{port}", name.escape_default()));
-        let _ = client.write_all(&SOCKS_REFUSED).await;
-        return;
+    let admitted = match canonical(&name).filter(|_| port > 0) {
+        Some(host) => proxy.admit(&host, port, 443).await.map(|()| host),
+        None => Err(format!(
+            "egress to {}:{port} is not in allow_domains",
+            name.escape_default()
+        )),
+    };
+    let host = match admitted {
+        Ok(host) => host,
+        Err(said) => {
+            proxy.note(&said);
+            let _ = client.write_all(&SOCKS_REFUSED).await;
+            return;
+        }
     };
     tunnel(
         client,
@@ -1692,14 +1796,13 @@ async fn serve(mut client: TcpStream, proxy: Arc<Proxy>) {
         .await;
         return;
     }
-    let name = format!("{host}:{port}");
-    if !proxy.permitted(&host, port, 443) {
-        proxy.refusal(&name);
+    if let Err(said) = proxy.admit(&host, port, 443).await {
+        proxy.note(&said);
         refuse(
             &mut client,
             "403 Forbidden",
             "",
-            &format!("wicket: egress to {name} is not in allow_domains\n"),
+            &format!("wicket: {said}\n"),
         )
         .await;
         return;
@@ -1727,6 +1830,11 @@ async fn raw_tunnel(
     port: u16,
     proxy: Arc<Proxy>,
 ) {
+    // The socket outlives a change of the lists, so its destination is
+    // checked again each time. Nobody is asked: it was listed, or is not.
+    if let Err(said) = proxy.listed(&host, port, 443) {
+        return proxy.note(&said);
+    }
     match proxy.dial(&host, port).await {
         Ok(mut upstream) => {
             proxy.tally.allowed.fetch_add(1, Relaxed);
@@ -1752,16 +1860,90 @@ fn socket_destinations(allow: &BTreeSet<String>) -> Vec<(String, u16)> {
         .collect()
 }
 
+// What carries `ssh` to a host: a tunnel through the proxy, opened with the
+// run's secret. `ssh` reads no proxy variable and has no login to give one,
+// so its ProxyCommand is this script, with the port and the login written
+// in. The script becomes `nc`, which is what `ssh` stops when it is done.
+// One helper puts the request for the tunnel ahead of what `ssh` sends, and
+// another takes the proxy's answer off the front of what comes back. A
+// refusal reaches the terminal with the proxy's own reason, ahead of
+// whatever `ssh` says about a closed connection.
+const SSH_PROXY: &str = r#"# Written by wicket for one run. Usage: bash this-file HOST PORT
+exec 3<&0
+exec /usr/bin/nc 127.0.0.1 {PORT} \
+    < <(printf 'CONNECT %s:%s HTTP/1.1\r\nHost: %s:%s\r\nProxy-Authorization: Basic {LOGIN}\r\n\r\n' "$1" "$2" "$1" "$2"
+        exec /bin/cat <&3) \
+    > >(IFS= read -r status
+        while IFS= read -r line && [ "$line" != $'\r' ] && [ -n "$line" ]; do :; done
+        if [ "${status#HTTP/1.1 200}" != "$status" ]; then exec /bin/cat; else exec /bin/cat >&2; fi)
+"#;
+
+// The public certificate authorities, for tools that verify against one
+// file. They are the roots this Mac itself trusts, read from its own store:
+// what its tools would be told by the trust service, which is closed to a
+// run held to named hosts. The file under /etc/ssl is an older list, without
+// authorities that sites have since moved to, and is the fallback.
+fn public_roots() -> String {
+    const STORE: &str = "/System/Library/Keychains/SystemRootCertificates.keychain";
+    let listed = std::process::Command::new("/usr/bin/security")
+        .args(["find-certificate", "-a", "-p", STORE])
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    match listed {
+        Ok(listed) if listed.status.success() => String::from_utf8(listed.stdout).ok(),
+        _ => None,
+    }
+    .filter(|roots| roots.contains("-----BEGIN CERTIFICATE-----"))
+    .unwrap_or_else(|| std::fs::read_to_string("/private/etc/ssl/cert.pem").unwrap_or_default())
+}
+
+// What points a JVM at the proxy: a JVM reads no proxy variable and has no
+// setting for a proxy's password. Built from jvm/ProxyAgent.java by
+// scripts/build-jvm-agent.sh and committed, so that building this crate
+// needs no JDK.
+const JVM_AGENT: &[u8] = include_bytes!("../jvm/proxy-agent.jar");
+
 pub struct Egress {
     // The runtime, when the proxy has one to itself.
     runtime: Option<tokio::runtime::Runtime>,
     listeners: Vec<tokio::task::JoinHandle<()>>,
     pub port: u16,
     proxy: Arc<Proxy>,
-    trust: Option<(PathBuf, PathBuf)>,
+    // The certificates the command is to trust: the ones the run adds, if
+    // any, by themselves, and a bundle of those with the public roots.
+    trust: (Option<PathBuf>, PathBuf),
+    // The script that carries `ssh` through the proxy.
+    ssh: PathBuf,
+    // The agent that points a JVM at the proxy.
+    jvm: PathBuf,
     // A directory of the run's own, for the tunnel sockets.
     dir: tempfile::TempDir,
     sockets: Vec<PathBuf>,
+}
+
+/// Changes the names a running proxy may and may not reach.
+#[derive(Clone)]
+pub struct Controller(Arc<Proxy>);
+
+impl Controller {
+    /// Replace the lists. One that is not given stays as it is. Connections
+    /// made from now on are held to the new lists, and one that is open
+    /// stays open. Hosts with rules, credentials or header edits are fixed
+    /// when the run starts and are not changed here.
+    pub fn update(
+        &self,
+        allow: Option<&BTreeSet<String>>,
+        deny: Option<&BTreeMap<String, String>>,
+    ) -> Result<()> {
+        let mut lists = match self.0.lists.write() {
+            Ok(lists) => lists,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *lists = Arc::new(lists.replaced(allow, deny)?);
+        Ok(())
+    }
 }
 
 fn rules(entries: &BTreeSet<String>) -> Result<Vec<Rule>> {
@@ -1774,12 +1956,23 @@ fn rules(entries: &BTreeSet<String>) -> Result<Vec<Rule>> {
 /// What one run's proxy permits.
 pub struct Config<'a> {
     pub allow: &'a BTreeSet<String>,
+    /// Hosts refused whatever else names them, each with the reason the
+    /// command is told, which may be empty. `*` stands for every host, and
+    /// an entry without a port covers every port.
+    pub deny: &'a BTreeMap<String, String>,
+    /// Asked about a host that neither list names. Without it such a host
+    /// is refused.
+    pub ask: Option<Ask>,
     /// Hosts limited to GET, HEAD and OPTIONS.
     pub read_only: &'a BTreeSet<String>,
     /// Host to the requests it allows, as `METHODS /path/pattern` rules.
     pub rules: &'a BTreeMap<String, Vec<String>>,
     /// A credential's name to the hosts that receive its real value.
     pub credentials: &'a BTreeMap<String, BTreeSet<String>>,
+    /// Credentials of which only a part is secret, by name.
+    pub masks: &'a BTreeMap<String, Mask>,
+    /// Hosts whose requests and answers have headers set or removed.
+    pub headers: &'a BTreeMap<String, HeaderEdits>,
     /// The hosts whose requests are signed with the account's AWS keys.
     pub aws: Option<Aws<'a>>,
     /// A host that issues tokens to what its answers hold.
@@ -1838,9 +2031,13 @@ impl Egress {
     pub fn start_on(runtime: &tokio::runtime::Handle, config: Config<'_>) -> Result<Self> {
         let Config {
             allow,
+            deny,
+            ask,
             read_only,
             rules: request_rules,
             credentials,
+            masks,
+            headers,
             aws,
             tokens,
             network,
@@ -1849,7 +2046,7 @@ impl Egress {
             report,
         } = config;
         let destinations = socket_destinations(allow);
-        let allow = rules(allow)?;
+        let lists = Lists::parse(allow, deny)?;
         // Explicit rules come first, so they win over the read-only set.
         let mut policies = Vec::new();
         for (host, allowed) in request_rules {
@@ -1860,16 +2057,42 @@ impl Egress {
             );
         }
         policies.extend(rules(read_only)?.into_iter().map(Policy::read_only));
-        ensure!(!allow.is_empty() || !policies.is_empty(), "no egress hosts");
         let mut secrets = Vec::new();
         for (name, hosts) in credentials {
             let real = keyring.text(name)?;
+            let (shape, shown) = Shape::new(masks.get(name), &real.get()?, &stand_in)
+                .with_context(|| format!("the mask of the credential {name}"))?;
             secrets.push(Secret {
                 name: name.clone(),
-                stand_in: stand_in(real.get()?.len())?,
+                shown,
+                shape,
                 real,
                 hosts: rules(hosts)?,
             });
+        }
+        for name in masks.keys() {
+            ensure!(
+                credentials.contains_key(name),
+                "a mask is for a credential the profile has, and {name} is not one"
+            );
+        }
+        let mut edits = Vec::new();
+        for (host, edit) in headers {
+            let hosts = rule(host).with_context(|| format!("invalid egress host {host:?}"))?;
+            // A credential a header names has to be one this host receives:
+            // anywhere else its stand-in would leave as it is.
+            let shown = |name: &str| {
+                secrets
+                    .iter()
+                    .find(|secret| {
+                        secret.name == name && secret.hosts.iter().any(|to| to.covers(&hosts, 443))
+                    })
+                    .map(|secret| secret.shown.clone())
+            };
+            edits.push(
+                edits::Edits::new(hosts.clone(), edit, &shown)
+                    .with_context(|| format!("headers for {host}"))?,
+            );
         }
         let mut signers = Vec::new();
         if let Some(aws) = aws {
@@ -1895,6 +2118,7 @@ impl Egress {
             .map(|(host, tokens)| issuer(host, tokens))
             .collect::<Result<Vec<_>>>()?;
         let inspecting = !policies.is_empty()
+            || !edits.is_empty()
             || !secrets.is_empty()
             || !signers.is_empty()
             || !issuers.is_empty()
@@ -1908,25 +2132,32 @@ impl Egress {
             .map(|authority| authority.certificate.pem())
             .unwrap_or_default();
         let added = format!("{own}\n{}", network.extra_roots());
-        let trust = if added.trim().is_empty() {
-            None
-        } else {
-            let dir = scratch.join("egress-trust");
-            std::fs::create_dir(&dir)?;
-            // Tools that take one bundle still need the public roots.
-            let system = std::fs::read_to_string("/private/etc/ssl/cert.pem").unwrap_or_default();
-            let (single, bundle) = (dir.join("authority.pem"), dir.join("bundle.pem"));
-            std::fs::write(&single, &added)?;
-            std::fs::write(&bundle, format!("{added}\n{system}"))?;
-            Some((single, bundle))
+        // Every run gets the bundle, also one that adds nothing: the tools
+        // of this system verify through its trust service, which a run held
+        // to named hosts cannot reach, and fall back to a file.
+        let dir = scratch.join("egress-trust");
+        std::fs::create_dir(&dir)?;
+        let bundle = dir.join("bundle.pem");
+        std::fs::write(&bundle, format!("{added}\n{}", public_roots()))?;
+        let single = match added.trim().is_empty() {
+            true => None,
+            false => {
+                let single = dir.join("authority.pem");
+                std::fs::write(&single, &added)?;
+                Some(single)
+            }
         };
+        let trust = (single, bundle);
         let mut seed = [0u8; 16];
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut seed)
             .ok()
             .context("random secret for the proxy")?;
         let proxy = Arc::new(Proxy {
-            allow,
+            lists: RwLock::new(Arc::new(lists)),
+            ask,
+            asked: tokio::sync::Mutex::default(),
             policies,
+            edits,
             secrets,
             signers,
             issuers,
@@ -2004,12 +2235,25 @@ impl Egress {
                 }
             }));
         }
+        let ssh = scratch.join("egress-ssh.sh");
+        {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let login = STANDARD.encode(format!("{PROXY_USER}:{}", proxy.secret));
+            let script = SSH_PROXY
+                .replace("{LOGIN}", &login)
+                .replace("{PORT}", &port.to_string());
+            std::fs::write(&ssh, script)?;
+        }
+        let jvm = scratch.join("egress-jvm-agent.jar");
+        std::fs::write(&jvm, JVM_AGENT)?;
         Ok(Self {
             runtime: None,
             listeners,
             port,
             proxy,
             trust,
+            ssh,
+            jvm,
             dir,
             sockets,
         })
@@ -2018,6 +2262,11 @@ impl Egress {
     /// The Unix sockets the command may connect to, besides the port.
     pub fn sockets(&self) -> &[PathBuf] {
         &self.sockets
+    }
+
+    /// A way to change the run's lists from another thread.
+    pub fn controller(&self) -> Controller {
+        Controller(self.proxy.clone())
     }
 
     pub fn environment(&self) -> Vec<std::ffi::OsString> {
@@ -2044,40 +2293,60 @@ impl Egress {
         }
         // Node's fetch and http modules read the proxy variables only on request.
         vars.push("NODE_USE_ENV_PROXY=1".into());
-        // SSH has no resolver here and cannot sign in to a proxy, so it is
-        // pointed at the socket that carries its destination's name. A host
-        // the profile does not list with its port has no such socket.
+        // SSH has no resolver here and reads no proxy variable, so it is
+        // given a command that opens its tunnel through the proxy. A host
+        // has to be listed with the port, as in "github.com:22".
         // Connection sharing needs a socket under ~/.ssh, which is absent.
         let mut ssh = std::ffi::OsString::from(
             "GIT_SSH_COMMAND=ssh -o ControlMaster=no -o ControlPath=none \
-             -o ProxyCommand='/usr/bin/nc -U ",
+             -o ProxyCommand='/bin/bash ",
         );
-        ssh.push(self.dir.path().join("to"));
-        ssh.push("/%h:%p'");
+        ssh.push(&self.ssh);
+        ssh.push(" %h %p'");
         vars.push(ssh);
-        if let Some((single, bundle)) = &self.trust {
-            let mut set = |key: &str, path: &Path| {
-                let mut entry = std::ffi::OsString::from(format!("{key}="));
-                entry.push(path);
-                vars.push(entry);
-            };
+        // The sockets of the destinations listed with a port when the run
+        // started, each named `host:port`, for a program that can do no
+        // more than connect.
+        let mut tunnels = std::ffi::OsString::from("WICKET_TUNNEL_DIR=");
+        tunnels.push(self.dir.path().join("to"));
+        vars.push(tunnels);
+        // A JVM takes none of the above. An agent, named where every JVM
+        // looks, reads these variables and sets the JVM's own properties.
+        // The login stays in HTTPS_PROXY and off the command line.
+        let mut agent = std::ffi::OsString::from("JAVA_TOOL_OPTIONS=-javaagent:");
+        agent.push(&self.jvm);
+        vars.push(agent);
+        let (single, bundle) = &self.trust;
+        let mut set = |key: &str, path: &Path| {
+            let mut entry = std::ffi::OsString::from(format!("{key}="));
+            entry.push(path);
+            vars.push(entry);
+        };
+        if let Some(single) = single {
+            // Node and a JVM come with public roots of their own, and take
+            // the run's certificates in addition.
             set("NODE_EXTRA_CA_CERTS", single);
-            for key in [
-                "SSL_CERT_FILE",
-                "CURL_CA_BUNDLE",
-                "REQUESTS_CA_BUNDLE",
-                "GIT_SSL_CAINFO",
-                "CARGO_HTTP_CAINFO",
-                "PIP_CERT",
-                "AWS_CA_BUNDLE",
-                // gRPC libraries carry roots of their own and read this.
-                "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
-            ] {
-                set(key, bundle);
-            }
+            set("WICKET_CA_FILE", single);
         }
+        for key in [
+            "SSL_CERT_FILE",
+            "CURL_CA_BUNDLE",
+            "REQUESTS_CA_BUNDLE",
+            "GIT_SSL_CAINFO",
+            "CARGO_HTTP_CAINFO",
+            "PIP_CERT",
+            "AWS_CA_BUNDLE",
+            // gRPC libraries carry roots of their own and read this.
+            "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+        ] {
+            set(key, bundle);
+        }
+        // A Go program asks the system's trust service, which the sandbox
+        // keeps closed, and reads SSL_CERT_FILE on macOS only with this
+        // setting (Go 1.27 and later; older ones ignore it).
+        vars.push("GODEBUG=x509sslcertoverrideplatform=1".into());
         for secret in &self.proxy.secrets {
-            vars.push(format!("{}={}", secret.name, secret.stand_in).into());
+            vars.push(format!("{}={}", secret.name, secret.shown).into());
         }
         // The names every AWS client reads. The values sign nothing a
         // server accepts.
@@ -2090,6 +2359,20 @@ impl Egress {
             }
         }
         vars
+    }
+
+    /// Maven's own settings, naming this proxy. Maven reads no proxy
+    /// variable and no JVM property: a proxy is in its settings file or
+    /// nowhere. The launcher writes this into the run's private home.
+    pub fn maven_settings(&self) -> String {
+        format!(
+            "<settings xmlns=\"http://maven.apache.org/SETTINGS/1.0.0\">\n  <proxies>\n    <proxy>\n      \
+             <id>wicket</id>\n      <active>true</active>\n      <protocol>http</protocol>\n      \
+             <host>127.0.0.1</host>\n      <port>{}</port>\n      <username>{PROXY_USER}</username>\n      \
+             <password>{}</password>\n      <nonProxyHosts>localhost|127.0.0.1|::1</nonProxyHosts>\n    \
+             </proxy>\n  </proxies>\n</settings>\n",
+            self.port, self.proxy.secret
+        )
     }
 
     pub fn activity(&self) -> serde_json::Value {
@@ -2281,11 +2564,20 @@ mod tests {
         assert_eq!(first.alpn_protocols, [b"http/1.1".to_vec()]);
     }
 
+    // The lists of a proxy that may reach `allow` and nothing else.
+    fn listing(allow: &[&str]) -> RwLock<Arc<Lists>> {
+        let allow = allow.iter().map(|entry| (*entry).to_owned()).collect();
+        RwLock::new(Arc::new(Lists::parse(&allow, &BTreeMap::new()).unwrap()))
+    }
+
     // A proxy with nothing allowed, for a test to add to.
     fn bare(network: Network) -> Proxy {
         Proxy {
-            allow: Vec::new(),
+            lists: listing(&[]),
+            ask: None,
+            asked: tokio::sync::Mutex::default(),
             policies: Vec::new(),
+            edits: Vec::new(),
             secrets: Vec::new(),
             signers: Vec::new(),
             issuers: Vec::new(),
@@ -2321,20 +2613,24 @@ mod tests {
         )
         .unwrap();
         let proxy = Proxy {
-            allow: hosts(&["open.example.com", "api.example.com"]),
+            lists: listing(&["open.example.com", "api.example.com"]),
             policies: vec![Policy::read_only(rule("*.registry.example.org").unwrap())],
             secrets: vec![Secret {
                 name: "TOKEN".into(),
-                stand_in: "fake_value_a".into(),
+                shown: "fake_value_a".into(),
+                shape: Shape::Whole,
                 real: Credential::fixed("TOKEN", "real".to_owned()),
                 hosts: hosts(&["api.example.com"]),
             }],
             issuers: vec![issuer],
             ..bare(Network::public())
         };
-        assert!(proxy.permitted("open.example.com", 443, 443));
-        assert!(proxy.permitted("a.registry.example.org", 443, 443));
-        assert!(!proxy.permitted("registry.example.org", 443, 443));
+        assert!(proxy.listed("open.example.com", 443, 443).is_ok());
+        assert!(proxy.listed("a.registry.example.org", 443, 443).is_ok());
+        assert_eq!(
+            proxy.listed("registry.example.org", 443, 443),
+            Err("egress to registry.example.org:443 is not in allow_domains".into())
+        );
         assert!(!proxy.inspected("open.example.com", 443));
         assert!(proxy.inspected("api.example.com", 443));
         assert!(proxy.inspected("a.registry.example.org", 443));
@@ -2450,7 +2746,7 @@ mod tests {
         };
         let proxy_for = |upstream: SocketAddr| {
             Arc::new(Proxy {
-                allow: vec![rule("open.example.org").unwrap()],
+                lists: listing(&["open.example.org"]),
                 policies: vec![Policy::read_only(rule("registry.example.org").unwrap())],
                 ..bare(pinned(upstream))
             })
@@ -2538,6 +2834,166 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refusal_a_question_and_a_change_of_the_lists_decide_the_next_connection() {
+        let hosts = [
+            "open.example.org",
+            "a.blocked.example.org",
+            "quiet.example.org",
+            "asked.example.org",
+            "odd.example.org",
+            "other.example.org",
+            "late.example.org",
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let network = Network::new(&wicket_net::Settings {
+            resolve: hosts
+                .map(|host| (host.to_owned(), address.to_string()))
+                .into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let questions = Arc::new(Mutex::new(Vec::new()));
+        let heard = questions.clone();
+        let ask: Ask = Arc::new(move |host, port| {
+            heard.lock().unwrap().push(format!("{host}:{port}"));
+            match host {
+                "asked.example.org" => Answer::Allow,
+                "odd.example.org" => Answer::Deny(Some("not for\r\nthis project".into())),
+                _ => Answer::Deny(None),
+            }
+        });
+        let allow = ["open.example.org", "*.blocked.example.org"]
+            .map(str::to_owned)
+            .into();
+        let deny = [
+            ("*.blocked.example.org", "use the mirror"),
+            ("quiet.example.org", ""),
+        ]
+        .map(|(entry, why)| (entry.to_owned(), why.to_owned()))
+        .into();
+        let proxy = Arc::new(Proxy {
+            lists: RwLock::new(Arc::new(Lists::parse(&allow, &deny).unwrap())),
+            ask: Some(ask),
+            ..bare(network)
+        });
+        // Every host is this one server, which counts what reaches it.
+        let reached = Arc::new(AtomicU64::new(0));
+        let counted = reached.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                let counted = counted.clone();
+                tokio::spawn(async move {
+                    let mut seen = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while let Ok(n @ 1..) = peer.read(&mut chunk).await {
+                        seen.extend_from_slice(&chunk[..n]);
+                        while let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                            seen.drain(..end + 4);
+                            counted.fetch_add(1, Relaxed);
+                            let said = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                            if peer.write_all(said).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let login = login();
+        let get =
+            |host: &str| format!("GET http://{host}/ HTTP/1.1\r\nHost: {host}\r\n{login}\r\n");
+        let asked = [
+            "open.example.org",
+            // Listed and refused: the refusal decides, and nobody is asked.
+            "a.blocked.example.org",
+            "quiet.example.org",
+            // In no list: asked about once, and the answer is kept.
+            "asked.example.org",
+            "asked.example.org",
+            "odd.example.org",
+            "other.example.org",
+            "other.example.org",
+        ]
+        .map(get);
+        let requests: Vec<&[u8]> = asked.iter().map(String::as_bytes).collect();
+        let reply = through_proxy(proxy.clone(), &requests).await;
+        assert_eq!(
+            statuses(&reply),
+            ["200", "403", "403", "200", "200", "403", "403", "403"],
+            "{reply}"
+        );
+        for said in [
+            "wicket: egress to a.blocked.example.org:80 is denied: use the mirror\n",
+            "wicket: egress to quiet.example.org:80 is in deny_domains\n",
+            "wicket: egress to odd.example.org:80 was refused when asked: not for this project\n",
+            "wicket: egress to other.example.org:80 was refused when asked\n",
+        ] {
+            assert!(reply.contains(said), "{said:?} in {reply}");
+        }
+        assert_eq!(
+            *questions.lock().unwrap(),
+            [
+                "asked.example.org:80",
+                "odd.example.org:80",
+                "other.example.org:80"
+            ]
+        );
+        assert_eq!(reached.load(Relaxed), 3);
+        assert!(
+            proxy
+                .tally
+                .refused
+                .lock()
+                .unwrap()
+                .contains("egress to asked.example.org:80 was allowed when asked")
+        );
+
+        // New lists take the place of the old ones for what comes next: a
+        // host that was open is refused, one that was refused is open, and
+        // an earlier answer does not outlast a refusal.
+        let allow = ["late.example.org", "quiet.example.org"]
+            .map(str::to_owned)
+            .into();
+        let deny = [("open.example.org", "retired"), ("asked.example.org", "")]
+            .map(|(entry, why)| (entry.to_owned(), why.to_owned()))
+            .into();
+        let replaced = proxy.lists().replaced(Some(&allow), Some(&deny)).unwrap();
+        *proxy.lists.write().unwrap() = Arc::new(replaced);
+        for (host, expected) in [
+            ("late.example.org", Ok(())),
+            ("quiet.example.org", Ok(())),
+            (
+                "open.example.org",
+                Err("egress to open.example.org:80 is denied: retired"),
+            ),
+            (
+                "asked.example.org",
+                Err("egress to asked.example.org:80 is in deny_domains"),
+            ),
+            (
+                "odd.example.org",
+                Err("egress to odd.example.org:80 was refused when asked: not for this project"),
+            ),
+        ] {
+            assert_eq!(
+                proxy.admit(host, 80, 80).await,
+                expected.map_err(str::to_owned),
+                "{host}"
+            );
+        }
+        // Only one of the two lists replaced: the other stays.
+        let kept = proxy
+            .lists()
+            .replaced(Some(&BTreeSet::new()), None)
+            .unwrap();
+        assert_eq!(kept.denied("open.example.org", 80), Some("retired"));
+        assert!(!kept.allowed("late.example.org", 80, 80));
+        assert_eq!(questions.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
     async fn through_a_forward_proxy_each_plain_request_still_passes_the_name_check() {
         // The organisation's proxy would fetch anything it is asked for, so
         // nothing may reach it that this proxy has not read.
@@ -2549,7 +3005,7 @@ mod tests {
         .unwrap()
         .with_proxy_login(Arc::new(|| Some("alice:s3cret".into())));
         let proxy = Arc::new(Proxy {
-            allow: vec![rule("open.example.org").unwrap()],
+            lists: listing(&["open.example.org"]),
             ..bare(network)
         });
         let seen = tokio::spawn(plain_upstream(parent));
@@ -2604,7 +3060,7 @@ mod tests {
         })
         .unwrap();
         let proxy = Arc::new(Proxy {
-            allow: vec![rule("open.example.org:22").unwrap()],
+            lists: listing(&["open.example.org:22"]),
             ..bare(network)
         });
         let connect = b"\x05\x01\x00\x03\x10open.example.org\x00\x16";
@@ -2656,9 +3112,13 @@ mod tests {
         let dir = tempfile::tempdir_in("/private/tmp").unwrap();
         let egress = Egress::start(Config {
             allow: &allow,
+            deny: &BTreeMap::new(),
+            ask: None,
             read_only: &["api.example.org:8443".to_owned()].into(),
             rules: &BTreeMap::new(),
             credentials: &BTreeMap::new(),
+            masks: &BTreeMap::new(),
+            headers: &BTreeMap::new(),
             aws: None,
             tokens: &BTreeMap::new(),
             network: Arc::new(Network::public()),
@@ -2674,40 +3134,207 @@ mod tests {
             .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
             .collect();
         assert_eq!(names, ["git.example.org:22"]);
-        let ssh = egress
-            .environment()
-            .into_iter()
-            .find_map(|entry| {
-                entry
-                    .into_string()
-                    .ok()?
-                    .strip_prefix("GIT_SSH_COMMAND=")
-                    .map(str::to_owned)
-            })
-            .unwrap();
+        let variable = |name: &str| {
+            let prefix = format!("{name}=");
+            egress
+                .environment()
+                .into_iter()
+                .find_map(|entry| entry.to_str()?.strip_prefix(&prefix).map(str::to_owned))
+                .unwrap()
+        };
+        // A program that can only connect is told where the sockets are.
         let directory = egress.sockets()[0].parent().unwrap().display().to_string();
+        assert_eq!(variable("WICKET_TUNNEL_DIR"), directory);
+        // SSH goes through the proxy, by a script that holds the login.
+        let script = dir.path().join("egress-ssh.sh");
         assert!(
-            ssh.ends_with(&format!(
-                "-o ProxyCommand='/usr/bin/nc -U {directory}/%h:%p'"
+            variable("GIT_SSH_COMMAND").ends_with(&format!(
+                "-o ProxyCommand='/bin/bash {} %h %p'",
+                script.display()
             )),
-            "{ssh}"
+            "{}",
+            variable("GIT_SSH_COMMAND")
+        );
+        // The public roots reach the command as a file, since it cannot ask
+        // the system's trust service for them, with the run's own authority
+        // among them. Node and a JVM get that one by itself.
+        let bundle = std::fs::read_to_string(variable("SSL_CERT_FILE")).unwrap();
+        assert!(bundle.matches("-----BEGIN CERTIFICATE-----").count() > 50);
+        assert_eq!(variable("CURL_CA_BUNDLE"), variable("SSL_CERT_FILE"));
+        assert_eq!(variable("GODEBUG"), "x509sslcertoverrideplatform=1");
+        let own = std::fs::read_to_string(variable("NODE_EXTRA_CA_CERTS")).unwrap();
+        assert_eq!(own.matches("-----BEGIN CERTIFICATE-----").count(), 1);
+        assert!(bundle.contains(own.trim()));
+        assert_eq!(variable("WICKET_CA_FILE"), variable("NODE_EXTRA_CA_CERTS"));
+        // Maven is told of the same proxy in its own form.
+        let maven = egress.maven_settings();
+        assert!(
+            maven.contains(&format!("<port>{}</port>", egress.port)),
+            "{maven}"
+        );
+        assert!(
+            maven.contains(&format!("<password>{}</password>", egress.proxy.secret)),
+            "{maven}"
         );
         // A client of the port finds its login in the address it is given.
-        let proxy = egress
-            .environment()
-            .into_iter()
-            .find_map(|entry| {
-                entry
-                    .into_string()
-                    .ok()?
-                    .strip_prefix("HTTPS_PROXY=")
-                    .map(str::to_owned)
-            })
-            .unwrap();
+        let proxy = variable("HTTPS_PROXY");
         assert!(
             proxy.starts_with("http://wicket:")
                 && proxy.ends_with(&format!("@127.0.0.1:{}", egress.port))
         );
+        egress.stop();
+    }
+
+    // The committed jar is the one built from the committed source.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_jvm_agent_was_built_from_its_source() {
+        let source = include_bytes!("../jvm/ProxyAgent.java");
+        let digest = hex(ring::digest::digest(&ring::digest::SHA256, source).as_ref());
+        let dir = tempfile::tempdir().unwrap();
+        let jar = dir.path().join("agent.jar");
+        std::fs::write(&jar, JVM_AGENT).unwrap();
+        let manifest = std::process::Command::new("/usr/bin/unzip")
+            .arg("-p")
+            .arg(&jar)
+            .arg("META-INF/MANIFEST.MF")
+            .output()
+            .unwrap();
+        // A manifest folds a long line onto the next, after a space.
+        let manifest = String::from_utf8(manifest.stdout)
+            .unwrap()
+            .replace("\r\n ", "")
+            .replace("\n ", "");
+        assert!(
+            manifest.contains("Premain-Class: wicket.proxy.ProxyAgent"),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains(&format!("Source-SHA256: {digest}")),
+            "run scripts/build-jvm-agent.sh: the jar records another source than {digest}\n{manifest}"
+        );
+    }
+
+    // The script that carries `ssh`, run as `ssh` runs it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ssh_is_carried_through_the_proxy_and_told_why_when_it_is_not() {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let network = Network::new(&wicket_net::Settings {
+            resolve: [(
+                "git.example.org".to_owned(),
+                upstream.local_addr().unwrap().to_string(),
+            )]
+            .into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let egress = Egress::start(Config {
+            allow: &["git.example.org:22".to_owned()].into(),
+            deny: &[(
+                "*.blocked.example.org".to_owned(),
+                "use the mirror".to_owned(),
+            )]
+            .into(),
+            ask: None,
+            read_only: &BTreeSet::new(),
+            rules: &BTreeMap::new(),
+            credentials: &BTreeMap::new(),
+            masks: &BTreeMap::new(),
+            headers: &BTreeMap::new(),
+            aws: None,
+            tokens: &BTreeMap::new(),
+            network: Arc::new(network),
+            keyring: &Keyring::new(BTreeMap::new()),
+            scratch: dir.path(),
+            report: Arc::new(|_| {}),
+        })
+        .unwrap();
+        // A run that adds no certificate still gets the public roots as a
+        // file, and nothing for the clients that only take additions.
+        let named = |name: &str| {
+            let prefix = format!("{name}=");
+            egress
+                .environment()
+                .into_iter()
+                .find_map(|entry| entry.to_str()?.strip_prefix(&prefix).map(str::to_owned))
+        };
+        let bundle = std::fs::read_to_string(named("SSL_CERT_FILE").unwrap()).unwrap();
+        assert!(bundle.matches("-----BEGIN CERTIFICATE-----").count() > 50);
+        assert_eq!(named("NODE_EXTRA_CA_CERTS"), None);
+        assert_eq!(named("WICKET_CA_FILE"), None);
+        let script = dir.path().join("egress-ssh.sh");
+        let carry = |host: &str, port: &str| {
+            Command::new("/bin/bash")
+                .arg(&script)
+                .args([host, port])
+                .env_clear()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        // A listed destination: bytes pass both ways, as they are, from the
+        // first one the server sends.
+        let mut carried = carry("git.example.org", "22");
+        let (mut peer, _) = upstream.accept().unwrap();
+        peer.write_all(b"SSH-2.0-test\r\n\x00\x01\xff").unwrap();
+        let mut said = [0u8; 17];
+        let mut output = carried.stdout.take().unwrap();
+        output.read_exact(&mut said).unwrap();
+        assert_eq!(&said, b"SSH-2.0-test\r\n\x00\x01\xff");
+        let mut input = carried.stdin.take().unwrap();
+        input.write_all(b"SSH-2.0-client\r\n").unwrap();
+        let mut heard = [0u8; 16];
+        peer.read_exact(&mut heard).unwrap();
+        assert_eq!(&heard, b"SSH-2.0-client\r\n");
+        // When the server hangs up, the command ends, though `ssh` has not
+        // closed its side yet.
+        drop(peer);
+        assert!(carried.wait().unwrap().success());
+        drop(input);
+        // And it is `nc` itself, so that `ssh`, which stops the command it
+        // started, stops the connection with it.
+        let mut held = carry("git.example.org", "22");
+        let (mut peer, _) = upstream.accept().unwrap();
+        peer.write_all(b"SSH-2.0-test\r\n").unwrap();
+        let mut greeting = [0u8; 14];
+        held.stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut greeting)
+            .unwrap();
+        held.kill().unwrap();
+        held.wait().unwrap();
+        assert_eq!(
+            peer.read(&mut greeting).unwrap(),
+            0,
+            "the server saw the end"
+        );
+        // A destination that is not listed, and one that is refused: the
+        // command fails and says what the proxy said.
+        for (host, port, said) in [
+            (
+                "git.example.org",
+                "2222",
+                "wicket: egress to git.example.org:2222 is not in allow_domains\n",
+            ),
+            (
+                "a.blocked.example.org",
+                "22",
+                "wicket: egress to a.blocked.example.org:22 is denied: use the mirror\n",
+            ),
+        ] {
+            let refused = carry(host, port).wait_with_output().unwrap();
+            // Nothing for `ssh` to read, which it reports as a closed
+            // connection after the reason.
+            assert!(refused.stdout.is_empty(), "{host}:{port}");
+            assert_eq!(String::from_utf8_lossy(&refused.stderr), said);
+        }
         egress.stop();
     }
 
@@ -2723,7 +3350,10 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let proxy = Arc::new(bare(network));
+        let proxy = Arc::new(Proxy {
+            lists: listing(&["git.example.org:22"]),
+            ..bare(network)
+        });
         let (mut near, far) = tokio::net::UnixStream::pair().unwrap();
         let served = tokio::spawn(raw_tunnel(far, "git.example.org".into(), 22, proxy.clone()));
         let (mut peer, _) = upstream.accept().await.unwrap();
@@ -2738,6 +3368,23 @@ mod tests {
         drop((near, peer));
         served.await.unwrap();
         assert_eq!(proxy.tally.allowed.load(Relaxed), 1);
+        // The socket is still there after the lists change, and it leads
+        // nowhere once its destination is refused.
+        let refused = [("git.example.org".to_owned(), "moved".to_owned())].into();
+        *proxy.lists.write().unwrap() =
+            Arc::new(proxy.lists().replaced(None, Some(&refused)).unwrap());
+        let (mut near, far) = tokio::net::UnixStream::pair().unwrap();
+        raw_tunnel(far, "git.example.org".into(), 22, proxy.clone()).await;
+        assert_eq!(near.read(&mut said).await.unwrap(), 0);
+        assert_eq!(proxy.tally.allowed.load(Relaxed), 1);
+        assert!(
+            proxy
+                .tally
+                .refused
+                .lock()
+                .unwrap()
+                .contains("egress to git.example.org:22 is denied: moved")
+        );
     }
 
     #[test]

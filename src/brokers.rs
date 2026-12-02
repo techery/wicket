@@ -68,10 +68,22 @@ impl Base {
 /// What the brokers refused or could not do. Each line is shown at once and
 /// kept for the audit record. No line holds a credential.
 #[derive(Default)]
-struct Notes(Mutex<Vec<String>>);
+pub struct Notes(Mutex<Vec<String>>);
+
+/// What decides about a host besides the profile's own lists.
+#[derive(Default)]
+pub struct Doors {
+    /// Hosts refused whatever else names them, with the reasons.
+    pub deny: BTreeMap<String, String>,
+    /// Asked about a host that no list names.
+    pub ask: Option<wicket_egress::Ask>,
+    /// Whoever started the run sends lists while it runs, so the proxy
+    /// starts even with none.
+    pub controlled: bool,
+}
 
 impl Notes {
-    fn add(&self, line: &str) {
+    pub fn add(&self, line: &str) {
         eprintln!("wicket: {line}");
         if let Ok(mut lines) = self.0.lock() {
             if lines.len() < 512 {
@@ -86,13 +98,13 @@ pub struct Brokers {
     pub base: Base,
     pub egress: Option<Egress>,
     pub relays: Option<Relays>,
-    notes: Arc<Notes>,
+    pub notes: Arc<Notes>,
 }
 
 impl Brokers {
     /// Start what `profile` asks for. Credentials are fetched now, so one
     /// that is missing fails the launch and not a request an hour in.
-    pub fn start(profile: &Profile, base: Base, scratch: &Path) -> Result<Self> {
+    pub fn start(profile: &Profile, base: Base, doors: Doors, scratch: &Path) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("wicket-broker")
@@ -121,7 +133,7 @@ impl Brokers {
             });
             Some(Relays::start_on(runtime.handle(), started, report)?)
         };
-        let egress = if profile.egress() {
+        let egress = if profile.egress() || doors.ask.is_some() || doors.controlled {
             let credentials = profile
                 .grants
                 .credentials
@@ -140,6 +152,18 @@ impl Brokers {
                 .iter()
                 .map(|(issuer, tokens)| (issuer.clone(), tokens.tokens()))
                 .collect();
+            let masks = profile
+                .identities
+                .masks
+                .iter()
+                .map(|(name, mask)| (name.clone(), mask.mask()))
+                .collect();
+            let headers = profile
+                .identities
+                .headers
+                .iter()
+                .map(|(host, headers)| (host.clone(), headers.edits()))
+                .collect();
             let aws = profile.identities.aws.as_ref();
             let program = aws.and_then(|aws| aws.program());
             let sink = notes.clone();
@@ -147,9 +171,13 @@ impl Brokers {
                 runtime.handle(),
                 wicket_egress::Config {
                     allow: &profile.grants.allow_domains,
+                    deny: &doors.deny,
+                    ask: doors.ask,
                     read_only: &profile.grants.read_only_domains,
                     rules: &rules,
                     credentials: &credentials,
+                    masks: &masks,
+                    headers: &headers,
                     aws: aws.map(|aws| wicket_egress::Aws {
                         hosts: &aws.hosts,
                         program: program.as_ref(),

@@ -32,13 +32,16 @@
     (regex #"^/dev/fd/[0-9]+$"))
 ; getpwuid and os.userInfo() resolve the account through this service.
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo")
-    ; Group lookups, libnotify, os_log and the per-user temp directory lookup
-    ; used by Foundation. None of them reaches files or the network.
-    (global-name "com.apple.system.opendirectoryd.membership")
+    ; libnotify and os_log. Neither reaches files or the network.
     (global-name "com.apple.system.notification_center")
     (global-name "com.apple.system.logger")
     (global-name "com.apple.logd")
-    (global-name "com.apple.bsd.dirhelper")
+    ; com.apple.system.opendirectoryd.membership and com.apple.bsd.dirhelper
+    ; stay out. libc names the account's temporary and cache directories
+    ; under /var/folders from the identifier the first one returns. A command
+    ; here may not touch those directories, so Foundation and the compilers
+    ; would fail to write their temporary files and module caches. Without
+    ; the lookup they fall back to TMPDIR and HOME, which belong to the run.
     ; Directory watching (fs.watch, chokidar, watchman, Rust notify). The
     ; daemon reports only paths this process may already stat. Names of
     ; short-lived files in the project's ancestor directories can show through.

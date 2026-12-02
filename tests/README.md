@@ -11,6 +11,10 @@ cargo build --locked --release
 
 `test_wicket.py` accepts an optional Node installation prefix. The Rust tests use disposable secrets, project trees, and cache fixtures. The separate smoke scripts exercise the release executable under the current account.
 
+One test of the default suite opens an application: a script in a throwaway bundle, started through Launch Services to check `--allow-apple-events`. It shows nothing, and is skipped in a session that cannot open applications. No test shows the `--ask` dialog. Its script is checked with the system's compiler, and a program stands in for the person who answers.
+
+The JVM agent is a jar committed beside its source in `crates/wicket-egress/jvm/`. After changing `ProxyAgent.java`, run `scripts/build-jvm-agent.sh` with a JDK. A test of the default suite fails when the jar records another source than the one beside it.
+
 ## Live package-manager tests
 
 The following scripts use the public npm registry and may populate the account's Wicket caches. The pnpm clone check requires an APFS project volume, and the Yarn check requires the version pinned by the fixture in the local Corepack cache.
@@ -151,4 +155,8 @@ Attempts to get around a rule are kept as tests, next to the rule they try:
 - ways of becoming another Redis user, NUL bytes in command names among them (`crates/wicket-service-redis`);
 - a process without the run's password at a service's loopback port, the server's real password included (`service_ports` in `tests/lab.py`, the port tests in `crates/wicket-service-postgres/src/tests.rs` and `crates/wicket-service-redis/tests/session.rs`);
 - a gRPC method outside a host's rules, and a real value echoed inside a gRPC message or its trailers (`crates/wicket-egress/tests/http2.rs`, `grpc` in `tests/lab.py`);
-- a request path that two parsers could read differently (`crates/wicket-egress/src/policy.rs`).
+- a request path that two parsers could read differently (`crates/wicket-egress/src/policy.rs`);
+- a refused host that an allow list, an earlier answer or a new list names all the same, and a command that asks about host after host (`crates/wicket-egress/src/lib.rs`, `crates/wicket-egress/src/lists.rs`, `refused_and_asked` and `live_lists` in `tests/lab.py`);
+- a file a pattern denies reached by renaming it, hard-linking it, or renaming a directory above it, and a directory name that would end a string in the profile (`patterns_deny_files_by_the_kind_of_name_they_have` in `tests/seatbelt.rs`, `src/glob.rs`);
+- a mask that would show a whole credential, a header a profile may not write, and a credential named in a header of a host it does not go to (`crates/wicket-egress/src/shape.rs`, `crates/wicket-egress/src/edits.rs`, `host_decisions` in `tests/permissions.py`);
+- the command reading the channel its lists arrive on (`live_lists` in `tests/lab.py`, `host_decisions` in `tests/permissions.py`).

@@ -47,6 +47,11 @@ pub struct Grants {
     pub gradle_test_workers: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub private_ipc: bool,
+    // Listen on any local port, on any address, and connect to any port of
+    // this machine's loopback. The plain switch; listen_local and
+    // connect_local below name single ports.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub local_binding: bool,
     pub listen_local: BTreeSet<u16>,
     pub listen_ephemeral: bool,
     pub connect_ephemeral: bool,
@@ -101,6 +106,81 @@ pub struct Machine {
     // the program is to listen on.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub tunnels: BTreeMap<String, Vec<String>>,
+    // Hosts the proxy refuses whatever else names them, each with the reason
+    // the command is told: a list of names, or a table of names to reasons.
+    // `"*"` is every host, and a name without a port covers every port.
+    #[serde(
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "refused"
+    )]
+    pub deny_domains: BTreeMap<String, String>,
+    // Who is asked about a host that no list names, while the command
+    // waits: `"dialog"`, or a command of the account's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask: Option<Ask>,
+}
+
+// `deny_domains = ["a.example"]` or `[deny_domains]` with a reason for each.
+fn refused<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Written {
+        Names(BTreeSet<String>),
+        Reasons(BTreeMap<String, String>),
+    }
+    Written::deserialize(deserializer)
+        .map(|written| match written {
+            Written::Names(names) => names
+                .into_iter()
+                .map(|name| (name, String::new()))
+                .collect(),
+            Written::Reasons(reasons) => reasons,
+        })
+        .map_err(|_| {
+            serde::de::Error::custom(
+                "deny_domains is a list of host names, or a table of host names to reasons",
+            )
+        })
+}
+
+/// Who answers for a host that neither list names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// A dialog on this Mac's screen.
+    Dialog,
+    /// A program of the account's. It finds the host in WICKET_ASK_HOST and
+    /// the port in WICKET_ASK_PORT, allows by ending with status 0, and may
+    /// print a reason for a refusal.
+    Program(Vec<String>),
+}
+
+impl<'de> Deserialize<'de> for Ask {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Written {
+            Name(String),
+            Command(Vec<String>),
+        }
+        match Written::deserialize(deserializer) {
+            Ok(Written::Name(name)) if name == "dialog" => Ok(Self::Dialog),
+            Ok(Written::Command(command)) => Ok(Self::Program(command)),
+            _ => Err(serde::de::Error::custom(
+                "ask is \"dialog\", or a command: a list that starts with the absolute path of a program",
+            )),
+        }
+    }
+}
+
+impl Serialize for Ask {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Dialog => serializer.serialize_str("dialog"),
+            Self::Program(command) => command.serialize(serializer),
+        }
+    }
 }
 
 /// What the launcher holds for the command and what it does with it.
@@ -127,6 +207,61 @@ pub struct Identities {
     pub service_definitions: BTreeMap<String, ServiceDefinition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub npm_registry: Option<Registry>,
+    // Headers set or removed on the requests of a host, and removed from
+    // its answers: `[headers."api.example.com"]`. The proxy opens the
+    // host's TLS to do it.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, HostHeaders>,
+    // Credentials of which only a part is secret: `[masks.NAME]`. What is
+    // not masked is shown to the command, so this is the account's to say.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub masks: BTreeMap<String, MaskSettings>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HostHeaders {
+    // A value may name one of the profile's credentials as `{NAME}`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub set: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub remove: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub strip_response: BTreeSet<String>,
+}
+
+impl HostHeaders {
+    pub fn edits(&self) -> wicket_egress::HeaderEdits {
+        wicket_egress::HeaderEdits {
+            set: self.set.clone(),
+            remove: self.remove.clone(),
+            strip_response: self.strip_response.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MaskSettings {
+    // A pattern whose first group matches each secret part of the value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extract: Option<String>,
+    // The value is a signed token, shown as one of the same form.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub jwt: bool,
+    // With `jwt`: the claims that are secret. The others are shown.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub claims: Vec<String>,
+}
+
+impl MaskSettings {
+    pub fn mask(&self) -> wicket_egress::Mask {
+        wicket_egress::Mask {
+            extract: self.extract.clone(),
+            jwt: self.jwt,
+            claims: self.claims.clone(),
+        }
+    }
 }
 
 /// One profile, as an account file holds it.
@@ -357,6 +492,7 @@ impl Grants {
         if self.gradle_in_process {
             ensure!(
                 !self.private_ipc
+                    && !self.local_binding
                     && self.listen_local.is_empty()
                     && !self.listen_ephemeral
                     && !self.connect_ephemeral
@@ -376,6 +512,7 @@ impl Grants {
                 + self.read_only_domains.len()
                 + self.credentials.len()
                 + usize::from(self.private_ipc)
+                + usize::from(self.local_binding)
                 + usize::from(self.listen_ephemeral)
                 + self.listen_local.len()
                 + self.connect_local.len()
@@ -462,9 +599,13 @@ impl Machine {
         merged.ca_files.extend(other.ca_files.clone());
         merged.client_certs.extend(other.client_certs.clone());
         merged.tunnels.extend(other.tunnels.clone());
+        merged.deny_domains.extend(other.deny_domains.clone());
         if other.upstream_proxy.is_some() {
             merged.upstream_proxy = other.upstream_proxy.clone();
             merged.upstream_proxy_auth_env = other.upstream_proxy_auth_env.clone();
+        }
+        if other.ask.is_some() {
+            merged.ask = other.ask.clone();
         }
         merged
     }
@@ -481,8 +622,13 @@ impl Machine {
 
     /// Programs the launcher starts for these settings.
     pub fn programs(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        let asked = match &self.ask {
+            Some(Ask::Program(command)) => Some(command),
+            _ => None,
+        };
         self.tunnels
             .values()
+            .chain(asked)
             .filter_map(|command| command.first().map(PathBuf::from))
     }
 
@@ -495,6 +641,23 @@ impl Machine {
             ensure!(
                 identifier(name) && self.upstream_proxy.is_some(),
                 "upstream_proxy_auth_env names a variable and needs upstream_proxy"
+            );
+        }
+        ensure!(self.deny_domains.len() <= 256, "too many deny_domains");
+        for entry in self.deny_domains.keys() {
+            ensure!(
+                wicket_egress::valid_deny_entry(entry),
+                "invalid deny_domains entry {entry:?}; name a host such as \"example.com\" or \"*.example.com\", optionally with :port, or \"*\" for every host"
+            );
+        }
+        if let Some(Ask::Program(command)) = &self.ask {
+            ensure!(
+                command
+                    .first()
+                    .is_some_and(|program| Path::new(program).is_absolute())
+                    && command.len() <= 32
+                    && command.iter().all(|arg| !arg.contains('\0')),
+                "ask is \"dialog\", or a command: a list that starts with the absolute path of a program"
             );
         }
         Ok(())
@@ -643,6 +806,20 @@ impl Profile {
                 .collect(),
             service_definitions,
             npm_registry: None,
+            headers: self
+                .identities
+                .headers
+                .iter()
+                .filter(|(host, _)| kept(host))
+                .map(|(host, headers)| (host.clone(), headers.clone()))
+                .collect(),
+            masks: self
+                .identities
+                .masks
+                .iter()
+                .filter(|(name, _)| request.credentials.contains_key(*name))
+                .map(|(name, mask)| (name.clone(), mask.clone()))
+                .collect(),
         };
         let mut machine = self.machine.clone();
         machine
@@ -684,6 +861,7 @@ impl Profile {
                 + identities.service_definitions.len()
                 + identities.rules.len()
                 + identities.tokens.len()
+                + identities.headers.len()
                 <= 128,
             "too many endpoints"
         );
@@ -710,6 +888,43 @@ impl Profile {
                 credential.hosts.iter().all(|host| self.reaches(host)),
                 "credential {name} needs hosts, each listed in allow_domains, read_only_domains or rules"
             );
+        }
+        for (name, mask) in &identities.masks {
+            ensure!(
+                self.grants.credentials.contains_key(name),
+                "masks names {name:?}, which is not one of the profile's credentials"
+            );
+            mask.mask()
+                .validate()
+                .with_context(|| format!("the mask of {name}"))?;
+        }
+        let credentials: BTreeSet<String> = self.grants.credentials.keys().cloned().collect();
+        for (host, headers) in &identities.headers {
+            ensure!(
+                self.reaches(host),
+                "headers names {host:?}, which must also be listed in allow_domains, read_only_domains or rules"
+            );
+            let edits = headers.edits();
+            edits
+                .validate(&credentials)
+                .with_context(|| format!("headers for {host}"))?;
+            // A credential in a header has to be one this host receives.
+            // Anywhere else its stand-in would be sent as it is.
+            let here = wicket_net::HostRule::parse(host);
+            for name in edits.credentials() {
+                let sent = self.grants.credentials.get(name).is_some_and(|credential| {
+                    credential.hosts.iter().any(|to| {
+                        match (wicket_net::HostRule::parse(to), &here) {
+                            (Some(to), Some(here)) => to.covers(here, 443),
+                            _ => false,
+                        }
+                    })
+                });
+                ensure!(
+                    sent,
+                    "headers for {host} name the credential {name}, whose hosts do not include {host}"
+                );
+            }
         }
         if let Some(aws) = &identities.aws {
             ensure!(
@@ -753,6 +968,7 @@ impl Profile {
         if let Some(r) = &identities.npm_registry {
             ensure!(
                 !self.grants.private_ipc
+                    && !self.grants.local_binding
                     && services.is_empty()
                     && !self.egress()
                     && self.grants.credentials.is_empty()
@@ -1020,6 +1236,9 @@ mod tests {
         mixed.grants.private_ipc = true;
         assert!(mixed.validate().is_err());
         mixed.grants.private_ipc = false;
+        mixed.grants.local_binding = true;
+        assert!(mixed.validate().is_err());
+        mixed.grants.local_binding = false;
         mixed.grants.connect_local.insert(443);
         assert!(mixed.validate().is_err());
     }
@@ -1107,6 +1326,14 @@ to = "db.corp.example:5432"
         )
         .unwrap();
         asked.validate().unwrap();
+        // The plain switch for local ports is a grant like the rest: a
+        // project may ask for it, and a file that does not is unchanged.
+        assert!(request("local_binding = true").unwrap().local_binding);
+        assert!(
+            !serde_json::to_string(&asked)
+                .unwrap()
+                .contains("local_binding")
+        );
         // Each of these is the account's to write. In a project file it is
         // not a rejected value but an unknown key, or the wrong shape.
         for account_only in [
@@ -1125,9 +1352,160 @@ to = "db.corp.example:5432"
             // it is shown, so a project cannot define one.
             "[services.db]\nkind = \"postgres\"\nto = \"evil.example.net:5432\"\nuser = \"app\"\npassword_env = \"AWS_SECRET_ACCESS_KEY\"\ntls = \"disable\"",
             "[services.db]\nkind = \"tcp\"\nto = \"db.corp.example:5432\"",
+            // Who is asked, what is refused, and what a command is shown of
+            // a credential or has written into its requests.
+            "ask = \"dialog\"",
+            "ask = [\"/bin/sh\", \"-c\", \"exit 0\"]",
+            "deny_domains = [\"blocked.example.net\"]",
+            "[headers.\"api.corp.example\"]\nremove = [\"Cookie\"]",
+            "[masks.API_TOKEN]\nextract = \"(.+)\"",
+            "[credentials.API_TOKEN]\nhosts = [\"api.corp.example\"]\nextract = \"x(.)\"",
         ] {
             assert!(request(account_only).is_err(), "{account_only}");
         }
+    }
+
+    #[test]
+    fn refused_hosts_are_a_list_or_a_table_with_reasons_and_someone_may_be_asked() {
+        let listed = profile("deny_domains = [\"a.example.com\", \"*:25\"]");
+        assert_eq!(
+            listed.machine.deny_domains,
+            [("*:25", ""), ("a.example.com", "")]
+                .map(|(entry, why)| (entry.to_owned(), why.to_owned()))
+                .into()
+        );
+        listed.validate().unwrap();
+        let reasoned = profile(
+            "ask = \"dialog\"\n[deny_domains]\n\"*.old.example.com\" = \"retired\"\n\"*\" = \"\"",
+        );
+        reasoned.validate().unwrap();
+        assert_eq!(
+            reasoned.machine.deny_domains["*.old.example.com"],
+            "retired"
+        );
+        assert_eq!(reasoned.machine.ask, Some(Ask::Dialog));
+        let program = profile("ask = [\"/usr/local/bin/asker\", \"--quiet\"]");
+        program.validate().unwrap();
+        assert_eq!(
+            program.machine.programs().collect::<Vec<_>>(),
+            [PathBuf::from("/usr/local/bin/asker")]
+        );
+        // A program the launcher starts is checked like every other one.
+        assert_eq!(program.programs(), [PathBuf::from("/usr/local/bin/asker")]);
+        // Written back as it was read, and not at all when it is absent.
+        let written = serde_json::to_value(&program).unwrap();
+        assert_eq!(
+            written["ask"],
+            serde_json::json!(["/usr/local/bin/asker", "--quiet"])
+        );
+        assert_eq!(serde_json::to_value(&reasoned).unwrap()["ask"], "dialog");
+        let plain = serde_json::to_string(&profile("allow_domains = [\"a.example.com\"]")).unwrap();
+        assert!(
+            !plain.contains("ask") && !plain.contains("deny_domains"),
+            "{plain}"
+        );
+        for wrong in [
+            "ask = \"always\"",
+            "ask = true",
+            "ask = []",
+            "ask = [\"asker\"]",
+            "deny_domains = \"a.example.com\"",
+            "deny_domains = [\"*.com\"]",
+            "deny_domains = [\"10.0.0.1\"]",
+            "[deny_domains]\n\"a.example.com\" = 1",
+        ] {
+            let parsed = toml::from_str::<Profile>(wrong).and_then(|profile| {
+                profile
+                    .validate()
+                    .map_err(|error| serde::de::Error::custom(format!("{error:#}")))
+            });
+            assert!(parsed.is_err(), "{wrong}");
+        }
+        // The account's settings are the base, and a profile adds to them:
+        // its refusals, and its own choice of whom to ask.
+        let merged = reasoned
+            .machine
+            .overlaid(&program.machine)
+            .overlaid(&listed.machine);
+        assert_eq!(merged.deny_domains.len(), 4);
+        assert_eq!(merged.ask, program.machine.ask);
+    }
+
+    #[test]
+    fn headers_and_masks_belong_to_hosts_and_credentials_the_profile_has() {
+        const BASE: &str = "allow_domains = [\"api.example.com\", \"*.eu.example.com\", \"open.example.com\"]\n\
+            [credentials.API_TOKEN]\nhosts = [\"api.example.com\", \"*.eu.example.com\"]\n\
+            [credentials.ID_TOKEN]\nhosts = [\"api.example.com\"]\n";
+        let with = |more: &str| profile(&format!("{BASE}{more}")).validate();
+        with("[headers.\"api.example.com\"]\nremove = [\"Cookie\"]\nstrip_response = [\"Server\"]\n\
+              [headers.\"api.example.com\".set]\nAuthorization = \"Bearer {API_TOKEN}\"\nX-Team = \"a\"\n\
+              [masks.API_TOKEN]\nextract = \"key=([a-z0-9]+)\"\n\
+              [masks.ID_TOKEN]\njwt = true\nclaims = [\"jti\"]\n")
+            .unwrap();
+        // The pattern of hosts a credential goes to covers the one host.
+        with("[headers.\"*.eu.example.com\".set]\nX-Key = \"{API_TOKEN}\"").unwrap();
+        for (wrong, said) in [
+            // A host the run does not reach.
+            (
+                "[headers.\"other.example.com\"]\nremove = [\"Cookie\"]",
+                "must also be listed",
+            ),
+            // A credential that does not go to this host: its stand-in
+            // would be sent there as it is.
+            (
+                "[headers.\"open.example.com\".set]\nX-Key = \"{API_TOKEN}\"",
+                "do not include",
+            ),
+            (
+                "[headers.\"*.eu.example.com\".set]\nX-Key = \"{ID_TOKEN}\"",
+                "do not include",
+            ),
+            (
+                "[headers.\"api.example.com\".set]\nX-Key = \"{NOBODY}\"",
+                "not one of the profile's",
+            ),
+            (
+                "[headers.\"api.example.com\".set]\nHost = \"x.example.com\"",
+                "the proxy's own",
+            ),
+            ("[headers.\"api.example.com\"]", "name a header"),
+            (
+                "[masks.NOBODY]\njwt = true",
+                "not one of the profile's credentials",
+            ),
+            ("[masks.API_TOKEN]\nextract = \"no group\"", "needs a group"),
+            (
+                "[masks.API_TOKEN]\njwt = true\nextract = \"(a)\"",
+                "either an extract pattern or jwt",
+            ),
+            (
+                "[masks.API_TOKEN]\nclaims = [\"jti\"]\nextract = \"(a)\"",
+                "set jwt = true",
+            ),
+        ] {
+            let error = format!("{:#}", with(wrong).unwrap_err());
+            assert!(error.contains(said), "{wrong}: {error}");
+        }
+        // A request that asks for less keeps what still applies to it.
+        let full = profile(&format!(
+            "{BASE}[headers.\"api.example.com\"]\nremove = [\"Cookie\"]\n\
+             [headers.\"open.example.com\"]\nremove = [\"Cookie\"]\n\
+             [masks.API_TOKEN]\nextract = \"(a)\"\n[masks.ID_TOKEN]\njwt = true\n"
+        ));
+        let asked: Grants = toml::from_str(
+            "allow_domains = [\"api.example.com\"]\n[credentials.ID_TOKEN]\nhosts = [\"api.example.com\"]",
+        )
+        .unwrap();
+        let narrowed = full.narrowed(&asked);
+        assert_eq!(
+            narrowed.identities.headers.keys().collect::<Vec<_>>(),
+            ["api.example.com"]
+        );
+        assert_eq!(
+            narrowed.identities.masks.keys().collect::<Vec<_>>(),
+            ["ID_TOKEN"]
+        );
+        narrowed.validate().unwrap();
     }
 
     #[test]

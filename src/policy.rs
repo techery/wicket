@@ -17,6 +17,53 @@ const NETWORK: &str = r#"
 (allow mach-lookup (global-name "com.apple.SystemConfiguration.DNSConfiguration"))
 (allow file-read* (literal "/private/etc/hosts") (literal "/private/etc/resolv.conf")
     (literal "/private/var/run/resolv.conf"))
+; Go, .NET, Swift and current pip verify TLS through the system's trust
+; service and have no other way. It fetches addresses a certificate names,
+; from outside the sandbox, which adds nothing to general network access. It
+; stays closed where a run is held to named hosts.
+(allow mach-lookup (global-name "com.apple.trustd.agent"))
+"#;
+
+// The plain switch for local ports. Seatbelt can name a port and not an
+// address, so a server that binds every interface can be reached from the
+// network this machine is on. The interface list is what such a server reads
+// to say where it listens.
+const LOCAL_BINDING: &str = r#"
+(allow network-bind (local ip "*:*"))
+(allow network-inbound (local ip "*:*"))
+(allow network-outbound (remote ip "localhost:*"))
+(allow sysctl-read (sysctl-name-prefix "net.routetable"))
+"#;
+
+// The system's trust service, for a run held to named hosts. Programs that
+// verify certificates through it and through nothing else (built with a Go
+// before 1.27, .NET, pip's default) cannot reach an allowed host without it.
+// The service fetches addresses that a certificate names, from outside the
+// sandbox, so a server the command reaches can make this machine connect
+// somewhere the lists do not name. It verifies against the system's
+// authorities, which do not include the one a run makes for opened hosts.
+const TRUST_SERVICE: &str = r#"
+(allow mach-lookup (global-name "com.apple.trustd.agent"))
+"#;
+
+// What `open`, `osascript` and a URL handler need: to send Apple Events and
+// to ask Launch Services to open something. Whatever is opened that way is
+// started by the system, outside this sandbox, with the account's full
+// access. The switch is for a command that is trusted that far. The last
+// two services are where macOS looks up, and asks for, a person's consent
+// to one application controlling another.
+const APPLE_EVENTS: &str = r#"
+(allow appleevent-send)
+(allow lsopen)
+(allow mach-lookup
+    (global-name "com.apple.coreservices.appleevents")
+    (global-name "com.apple.CoreServices.coreservicesd")
+    (global-name "com.apple.coreservices.quarantine-resolver")
+    (global-name "com.apple.coreservices.launchservicesd")
+    (global-name "com.apple.lsd.mapdb")
+    (global-name "com.apple.lsd.modifydb")
+    (global-name "com.apple.tccd")
+    (global-name "com.apple.tccd.system"))
 "#;
 
 // Match one path component case-insensitively: APFS volumes are usually
@@ -285,6 +332,8 @@ pub fn arguments(
 (deny file-ioctl (ioctl-command #x80017472))"##,
         );
     }
+    let local_binding = limits.allow_local_binding
+        || matches!(&network, Network::Endpoints(p, _) if p.local_binding);
     match network {
         Network::Offline => {}
         Network::Endpoints(p, relays) => {
@@ -340,6 +389,16 @@ pub fn arguments(
             profile.push_str("\n(allow network-outbound (literal (param \"REGISTRY_SOCKET\")))\n");
         }
     }
+    // After every rule above: the last match decides.
+    if local_binding {
+        profile.push_str(LOCAL_BINDING);
+    }
+    if limits.allow_apple_events {
+        profile.push_str(APPLE_EVENTS);
+    }
+    if limits.allow_trust_service {
+        profile.push_str(TRUST_SERVICE);
+    }
     for (i, path) in grants.iter().enumerate() {
         let key = format!("READ_{i}");
         parameter(&mut args, &key, path);
@@ -390,6 +449,38 @@ pub fn arguments(
             );
         }
     }
+    // The same by pattern. The directory a pattern is anchored to is a
+    // parameter, quoted by the profile itself, and what follows it is made
+    // of brackets and the few characters a pattern may hold.
+    for (globs, ops, prefix) in [
+        (
+            &limits.deny_read_globs,
+            "file-read* file-map-executable process-exec file-write*",
+            "R",
+        ),
+        (&limits.deny_write_globs, "file-write*", "W"),
+    ] {
+        for (i, glob) in globs.iter().enumerate() {
+            let key = format!("GLOB_{prefix}_{i}");
+            parameter(&mut args, &key, &glob.base);
+            let under = |tail: &str| {
+                format!("(regex (string-append \"^\" (regex-quote (param \"{key}\")) \"{tail}\"))")
+            };
+            profile.push_str(&format!(
+                "\n(deny {ops} {}{message})",
+                under(&glob.matched())
+            ));
+            // A directory the pattern names on the way cannot be renamed
+            // from under it either.
+            for ancestor in glob.ancestors() {
+                profile.push_str(&format!(
+                    "\n(deny file-write-unlink (require-all (vnode-type DIRECTORY) {}))",
+                    under(&ancestor)
+                ));
+            }
+            pinned.extend(glob.base.ancestors().take_while(|p| p.starts_with(project)));
+        }
+    }
     for (i, path) in pinned.into_iter().enumerate() {
         let key = format!("PIN_{i}");
         parameter(&mut args, &key, path);
@@ -425,6 +516,97 @@ mod tests {
     }
 
     #[test]
+    fn a_pattern_reaches_the_profile_as_a_parameter_and_an_expression_of_plain_characters() {
+        let odd = PathBuf::from("/project/my \"app\"");
+        let mut limits = crate::config::Limits::default();
+        limits
+            .deny_read_globs
+            .insert(crate::glob::Glob::new(odd.clone(), "secrets/*.json").unwrap());
+        limits
+            .deny_write_globs
+            .insert(crate::glob::Glob::new(odd.clone(), "**/*.lock").unwrap());
+        let args = arguments(
+            Path::new("/project"),
+            Path::new("/scratch"),
+            &[],
+            &limits,
+            Network::Offline,
+        );
+        let profile = args.last().unwrap().to_str().unwrap();
+        // The directory is data. Only its name as a parameter is in the text.
+        assert!(args.contains(&OsString::from(format!("GLOB_R_0={}", odd.display()))));
+        assert!(!profile.contains("my \\\"app") && !profile.contains("my \"app"));
+        assert!(profile.contains(
+            r#"(deny file-read* file-map-executable process-exec file-write* (regex (string-append "^" (regex-quote (param "GLOB_R_0")) "/[sS][eE][cC][rR][eE][tT][sS]/[^/]*[.][jJ][sS][oO][nN](/.*)?$")))"#
+        ));
+        // The directory the pattern names on the way stays in place.
+        assert!(profile.contains(
+            r#"(deny file-write-unlink (require-all (vnode-type DIRECTORY) (regex (string-append "^" (regex-quote (param "GLOB_R_0")) "/[sS][eE][cC][rR][eE][tT][sS]$"))))"#
+        ));
+        assert!(profile.contains(
+            r#"(deny file-write* (regex (string-append "^" (regex-quote (param "GLOB_W_0")) "(/[^/]+)*/[^/]*[.][lL][oO][cC][kK](/.*)?$")))"#
+        ));
+        // So do the pattern's own directory and those above it in the project.
+        for pinned in ["/project/my \"app\"", "/project"] {
+            assert!(
+                args.iter().any(|arg| arg.to_str().is_some_and(
+                    |arg| arg.starts_with("PIN_") && arg.ends_with(&format!("={pinned}"))
+                )),
+                "{pinned}"
+            );
+        }
+        // The built-in rules still have the last word.
+        assert!(profile.ends_with(&protected(false, "")));
+    }
+
+    #[test]
+    fn apple_events_are_allowed_by_their_switch_alone() {
+        let profile = |limits: &crate::config::Limits| {
+            let args = arguments(
+                Path::new("/project"),
+                Path::new("/scratch"),
+                &[],
+                limits,
+                Network::Offline,
+            );
+            args.last().unwrap().to_str().unwrap().to_owned()
+        };
+        let closed = profile(&crate::config::Limits::default());
+        assert!(!closed.contains("appleevent-send") && !closed.contains("lsopen"));
+        let open = profile(&crate::config::Limits {
+            allow_apple_events: true,
+            ..Default::default()
+        });
+        assert!(open.contains("(allow appleevent-send)\n(allow lsopen)"));
+    }
+
+    #[test]
+    fn the_trust_service_is_open_with_general_network_access_or_by_its_switch() {
+        let profile = |limits: &crate::config::Limits, network: Network<'_>| {
+            let args = arguments(
+                Path::new("/project"),
+                Path::new("/scratch"),
+                &[],
+                limits,
+                network,
+            );
+            args.last().unwrap().to_str().unwrap().to_owned()
+        };
+        const SERVICE: &str = r#"(allow mach-lookup (global-name "com.apple.trustd.agent"))"#;
+        let closed = crate::config::Limits::default();
+        let open = crate::config::Limits {
+            allow_trust_service: true,
+            ..Default::default()
+        };
+        let grants = crate::permissions::Grants::default();
+        let sockets = std::collections::BTreeMap::new();
+        assert!(!profile(&closed, Network::Offline).contains(SERVICE));
+        assert!(!profile(&closed, Network::Endpoints(&grants, &sockets)).contains(SERVICE));
+        assert!(profile(&closed, Network::Unrestricted(&[])).contains(SERVICE));
+        assert!(profile(&open, Network::Endpoints(&grants, &sockets)).contains(SERVICE));
+    }
+
+    #[test]
     fn general_network_access_leaves_loopback_to_explicit_ports() {
         let args = arguments(
             Path::new("/project"),
@@ -448,6 +630,70 @@ mod tests {
                 r#"(allow network-outbound (remote tcp "localhost:5432"))"#,
             ]
         );
+    }
+
+    #[test]
+    fn the_plain_switch_for_local_ports_follows_every_other_network_rule() {
+        let open = crate::config::Limits {
+            allow_local_binding: true,
+            ..Default::default()
+        };
+        let closed = crate::config::Limits::default();
+        let ports = crate::permissions::Grants {
+            listen_local: [5173].into(),
+            ..Default::default()
+        };
+        let granted = crate::permissions::Grants {
+            local_binding: true,
+            ..Default::default()
+        };
+        let none = std::collections::BTreeMap::new();
+        let profile = |limits: &crate::config::Limits, network: Network<'_>| {
+            let args = arguments(
+                Path::new("/project"),
+                Path::new("/scratch"),
+                &[],
+                limits,
+                network,
+            );
+            args.last().unwrap().to_str().unwrap().to_owned()
+        };
+        // From a flag or the account's settings in any mode, or from the
+        // profile of the run.
+        for text in [
+            profile(&open, Network::Offline),
+            profile(&open, Network::Unrestricted(&[])),
+            profile(&open, Network::Endpoints(&ports, &none)),
+            profile(&closed, Network::Endpoints(&granted, &none)),
+        ] {
+            let at = text.find(LOCAL_BINDING.trim()).expect("the switch's rules");
+            // The last matching rule decides, so nothing that closes a port
+            // may follow.
+            assert!(!text[at..].contains("(deny network-"), "{text}");
+        }
+        // The modes that close binding and loopback do so before it.
+        let fenced = profile(&open, Network::Endpoints(&ports, &none));
+        assert!(fenced.find("(deny network-bind)") < fenced.find(LOCAL_BINDING.trim()));
+        let general = profile(&open, Network::Unrestricted(&[]));
+        assert!(
+            general
+                .find(r#"(deny network-outbound (remote tcp "localhost:*")"#)
+                .is_some()
+        );
+        for text in [
+            profile(&closed, Network::Offline),
+            profile(&closed, Network::Unrestricted(&[])),
+            profile(&closed, Network::Endpoints(&ports, &none)),
+        ] {
+            assert!(!text.contains(r#"network-bind (local ip"#), "{text}");
+            assert!(!text.contains("net.routetable"), "{text}");
+        }
+        // The trust service goes with general network access and with
+        // nothing else: it reaches the network from outside the sandbox.
+        let trust = "com.apple.trustd.agent";
+        assert!(profile(&closed, Network::Unrestricted(&[])).contains(trust));
+        assert!(!profile(&closed, Network::Offline).contains(trust));
+        assert!(!profile(&open, Network::Endpoints(&ports, &none)).contains(trust));
     }
 
     #[test]

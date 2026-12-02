@@ -1,15 +1,21 @@
 #[cfg(target_os = "macos")]
 mod app;
 #[cfg(target_os = "macos")]
+mod ask;
+#[cfg(target_os = "macos")]
 mod audit;
 #[cfg(target_os = "macos")]
 mod brokers;
 #[cfg(target_os = "macos")]
 mod config;
 #[cfg(target_os = "macos")]
+mod control;
+#[cfg(target_os = "macos")]
 mod denials;
 #[cfg(target_os = "macos")]
 mod doctor;
+#[cfg(target_os = "macos")]
+mod glob;
 #[cfg(target_os = "macos")]
 mod hex;
 #[cfg(target_os = "macos")]

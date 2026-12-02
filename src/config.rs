@@ -84,7 +84,11 @@ struct Sandbox {
     toolchains: Vec<PathBuf>,
     git_write: bool,
     allow_pty: bool,
+    allow_local_binding: bool,
+    allow_apple_events: bool,
+    allow_trust_service: bool,
     report_denials: bool,
+    live_denials: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -225,7 +229,7 @@ pub fn env_name(name: &str) -> Result<()> {
         !name.is_empty()
             && !name.starts_with(|c: char| c.is_ascii_digit())
             && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-            && !matches!(name, "HOME" | "TMPDIR" | "PATH")
+            && !matches!(name, "HOME" | "CFFIXED_USER_HOME" | "TMPDIR" | "PATH")
             && !name.starts_with("WICKET_")
             && !name.starts_with("DYLD_"),
         "cannot pass environment variable {name:?} to the command"
@@ -285,11 +289,24 @@ pub struct Limits {
     pub writes: Vec<PathBuf>,
     pub deny_read: BTreeSet<PathBuf>,
     pub deny_write: BTreeSet<PathBuf>,
+    // The same by pattern, for files with a kind of name and no fixed place.
+    pub deny_read_globs: BTreeSet<crate::glob::Glob>,
+    pub deny_write_globs: BTreeSet<crate::glob::Glob>,
     // Let Git record work in the project repository. Hooks, configuration and
     // redirects stay fixed.
     pub git_write: bool,
     // Let the command create pseudo-terminals. It cannot open existing ones.
     pub allow_pty: bool,
+    // Let the command listen on any local port, on any address, and connect
+    // to any port of this machine's loopback. The plain switch: a profile's
+    // listen_local and connect_local name single ports instead.
+    pub allow_local_binding: bool,
+    // Let the command send Apple Events and ask Launch Services to open
+    // files and applications. What it opens runs outside the sandbox.
+    pub allow_apple_events: bool,
+    // Let the command ask the system's trust service about a certificate
+    // in a run held to named hosts. General network access includes it.
+    pub allow_trust_service: bool,
     // Marker attached to kernel denials for the optional report.
     pub denial_tag: Option<String>,
 }
@@ -302,6 +319,8 @@ pub struct Effective {
     pub network: Access,
     pub requested_network: Access,
     command_network: Option<Access>,
+    // Whether an account rule said what network this command gets.
+    network_chosen: bool,
     pub policy_name: Option<String>,
     pub request: Option<crate::requests::Request>,
     pub policy: Option<crate::permissions::Loaded>,
@@ -314,6 +333,8 @@ pub struct Effective {
     pub apple_clt: bool,
     pub toolchains: Vec<PathBuf>,
     pub report_denials: bool,
+    // Print each denial as it happens, and not only the list at the end.
+    pub live_denials: bool,
     pub trace: Vec<String>,
 }
 
@@ -334,9 +355,27 @@ fn relative(base: &Path, value: &Path) -> Result<PathBuf> {
             .as_encoded_bytes()
             .iter()
             .any(|c| b"*?[]".contains(c)),
-        "globs are unsupported; specify a literal directory or file: {value:?}"
+        "write_only takes directories and files, and deny_read and deny_write also patterns: {value:?}"
     );
     literal(&base.join(value))
+}
+
+// An entry of deny_read or deny_write: a path, or a pattern for names.
+enum Denied {
+    Path(PathBuf),
+    Pattern(crate::glob::Glob),
+}
+
+fn denied(base: &Path, value: &Path) -> Result<Denied> {
+    if !crate::glob::is_pattern(value) {
+        return relative(base, value).map(Denied::Path);
+    }
+    let pattern = value
+        .to_str()
+        .with_context(|| format!("a pattern is text: {value:?}"))?;
+    crate::glob::Glob::new(literal(base)?, pattern)
+        .map(Denied::Pattern)
+        .with_context(|| format!("pattern {pattern:?}"))
 }
 
 impl Effective {
@@ -359,6 +398,7 @@ impl Effective {
             network: Access::Off,
             requested_network: Access::Off,
             command_network: None,
+            network_chosen: false,
             policy: None,
             policy_name: None,
             request: None,
@@ -369,6 +409,7 @@ impl Effective {
             apple_clt: false,
             toolchains: Vec::new(),
             report_denials: false,
+            live_denials: false,
             trace: Vec::new(),
         }
     }
@@ -381,10 +422,16 @@ impl Effective {
         only: Option<&[PathBuf]>,
     ) -> Result<()> {
         for p in read {
-            self.limits.deny_read.insert(relative(base, p)?);
+            match denied(base, p)? {
+                Denied::Path(path) => self.limits.deny_read.insert(path),
+                Denied::Pattern(glob) => self.limits.deny_read_globs.insert(glob),
+            };
         }
         for p in write {
-            self.limits.deny_write.insert(relative(base, p)?);
+            match denied(base, p)? {
+                Denied::Path(path) => self.limits.deny_write.insert(path),
+                Denied::Pattern(glob) => self.limits.deny_write_globs.insert(glob),
+            };
         }
         if let Some(paths) = only {
             let mut intersection = BTreeSet::new();
@@ -403,6 +450,9 @@ impl Effective {
         Ok(())
     }
     fn apply(&mut self, rule: &Rule, base: &Path, local: bool, label: &str) -> Result<()> {
+        if !local && (rule.policy.is_some() || rule.network.is_some()) {
+            self.network_chosen = true;
+        }
         if let Some(name) = &rule.policy {
             ensure!(
                 !local && rule.network.is_none(),
@@ -682,7 +732,7 @@ pub fn resolve(
 ) -> Result<Effective> {
     let personal = Personal::load(home)?;
     let workspace = Workspace::new(&personal, invocation, explicit)?;
-    resolve_named(home, &personal, workspace, command, requested, None)
+    resolve_named(home, &personal, workspace, command, requested, None, false)
 }
 
 pub struct Workspace {
@@ -715,6 +765,9 @@ pub fn resolve_named(
     command: &[OsString],
     requested: Option<Access>,
     named: Option<&str>,
+    // The invocation has someone to ask about hosts, or sends lists of
+    // them while the command runs.
+    open_ended: bool,
 ) -> Result<Effective> {
     let file = personal_dir(home).join("config.toml");
     let Workspace { root, cwd } = workspace;
@@ -745,7 +798,11 @@ pub fn resolve_named(
     result.toolchains = global.sandbox.toolchains.clone();
     result.limits.git_write = global.sandbox.git_write;
     result.limits.allow_pty = global.sandbox.allow_pty;
+    result.limits.allow_local_binding = global.sandbox.allow_local_binding;
+    result.limits.allow_apple_events = global.sandbox.allow_apple_events;
+    result.limits.allow_trust_service = global.sandbox.allow_trust_service;
     result.report_denials = global.sandbox.report_denials;
+    result.live_denials = global.sandbox.live_denials;
     if !result.pass_env.is_empty()
         || result.apple_clt
         || !result.toolchains.is_empty()
@@ -869,6 +926,24 @@ pub fn resolve_named(
         } else {
             result.network = Access::Off;
         }
+    }
+    // A run whose hosts are decided while it runs goes through the proxy
+    // from an empty profile: nothing is reachable until it is allowed. The
+    // invocation asks for that over the account's rules, as --network does.
+    // The account's own `ask` applies where no rule chose a network.
+    let asking = open_ended || (global.network.ask.is_some() && !result.network_chosen);
+    if asking && requested.is_none() && result.policy.is_none() && result.request.is_none() {
+        result.network = Access::Profile;
+        result.policy = Some(crate::permissions::Loaded {
+            name: "open".into(),
+            digest: crate::hex::encode(ring::digest::digest(&ring::digest::SHA256, b"")),
+            signer: None,
+            files: Vec::new(),
+            profile: crate::permissions::Profile::default(),
+        });
+        result
+            .trace
+            .push("no profile: hosts are decided while the command runs".into());
     }
     if let Some(access) = requested {
         result.network = access;
@@ -1144,13 +1219,18 @@ mod tests {
         for data in [
             "[files]\nread=['/etc']",
             "[files]\nwrite_only=['../x']",
-            "[files]\ndeny_read=['private/**']",
+            "[files]\nwrite_only=['private/**']",
+            "[files]\ndeny_read=['../private/**']",
             "[files]\ndeny_read=wrong",
         ] {
             fs::write(&local, data).unwrap();
             let error = resolve(&home, &cwd, None, &cmd, None).err().unwrap();
             assert!(format!("{error:#}").contains(local.to_str().unwrap()));
         }
+        // A pattern narrows like a path does, so a folder may write one.
+        fs::write(&local, "[files]\ndeny_read=['private/**']").unwrap();
+        let narrowed = resolve(&home, &cwd, None, &cmd, None).unwrap();
+        assert_eq!(narrowed.limits.deny_read_globs.len(), 1);
     }
 
     #[test]
@@ -1274,6 +1354,119 @@ mod tests {
 #[cfg(test)]
 mod strict_shell_tests {
     use super::*;
+    #[test]
+    fn a_run_whose_hosts_are_decided_later_starts_from_an_empty_profile() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap();
+        let (open, closed) = (home.join("open"), home.join("closed"));
+        fs::create_dir_all(personal_dir(&home).join("policies")).unwrap();
+        fs::create_dir(&open).unwrap();
+        fs::create_dir(&closed).unwrap();
+        fs::write(closed.join(".wicket.toml"), "[defaults]\nnetwork='off'").unwrap();
+        fs::write(
+            personal_dir(&home).join("policies/api.toml"),
+            "allow_domains = [\"api.example.com\"]",
+        )
+        .unwrap();
+        let settings = personal_dir(&home).join("config.toml");
+        let plan =
+            |settings_text: &str, dir: &Path, command: &str, requested, named, open_ended| {
+                fs::write(&settings, settings_text).unwrap();
+                let personal = Personal::load(&home).unwrap();
+                let workspace = Workspace::new(&personal, dir, None).unwrap();
+                resolve_named(
+                    &home,
+                    &personal,
+                    workspace,
+                    &[command.into()],
+                    requested,
+                    named,
+                    open_ended,
+                )
+                .unwrap()
+            };
+        let opened = |plan: &Effective| {
+            plan.network == Access::Profile
+                && plan.policy.as_ref().is_some_and(|loaded| {
+                    loaded.name == "open" && !loaded.profile.egress() && loaded.signer.is_none()
+                })
+        };
+        const ASKING: &str = "[network]\nask = \"dialog\"\n";
+        // Nothing asks and nothing is sent: a run without a profile is offline.
+        let offline = plan("", &open, "tool", None, None, false);
+        assert!(offline.network == Access::Off && offline.policy.is_none());
+        // The invocation asks, or the account's settings do.
+        assert!(opened(&plan("", &open, "tool", None, None, true)));
+        assert!(opened(&plan(ASKING, &open, "tool", None, None, false)));
+        // A network the invocation names stays what it names.
+        for requested in [Access::Off, Access::Full, Access::NpmRegistryOnly] {
+            let named = plan(ASKING, &open, "tool", Some(requested), None, false);
+            assert!(named.network == requested && named.policy.is_none());
+        }
+        // A rule of the account's that chose a network for the command is
+        // left alone by the account's own `ask`, and gives way to the
+        // invocation, as it does to --network.
+        let ruled = format!("{ASKING}[commands.tool]\nnetwork = \"off\"\n");
+        let kept = plan(&ruled, &open, "tool", None, None, false);
+        assert!(kept.network == Access::Off && kept.policy.is_none());
+        assert!(opened(&plan(&ruled, &open, "other", None, None, false)));
+        assert!(opened(&plan(&ruled, &open, "tool", None, None, true)));
+        // A selected profile is the profile, and whoever is asked adds to it.
+        let profiled = plan(ASKING, &open, "tool", None, Some("api"), true);
+        assert_eq!(profiled.policy.as_ref().unwrap().name, "api");
+        assert_eq!(profiled.machine.ask, Some(crate::permissions::Ask::Dialog));
+        // A directory that closes the network closes this as well.
+        for (settings_text, open_ended) in [("", true), (ASKING, false)] {
+            let narrowed = plan(settings_text, &closed, "tool", None, None, open_ended);
+            assert_eq!(narrowed.network, Access::Off);
+        }
+    }
+
+    #[test]
+    fn deny_lists_take_paths_and_patterns_and_write_only_takes_paths() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap();
+        let p = home.join("project");
+        fs::create_dir_all(p.join("sub")).unwrap();
+        fs::write(
+            p.join(".wicket.toml"),
+            "[files]\ndeny_read = ['secrets', '**/*.pem']\ndeny_write = ['dist/*.map']\n\
+             [commands.tool]\ndeny_read = ['*.key']",
+        )
+        .unwrap();
+        fs::write(
+            p.join("sub/.wicket.toml"),
+            "[files]\ndeny_read = ['*.env.local']",
+        )
+        .unwrap();
+        let plan = resolve(&home, &p.join("sub"), None, &["tool".into()], None).unwrap();
+        assert!(plan.limits.deny_read.contains(&p.join("secrets")));
+        let patterns = |globs: &BTreeSet<crate::glob::Glob>| -> Vec<(PathBuf, String)> {
+            globs
+                .iter()
+                .map(|glob| (glob.base.clone(), glob.pattern.clone()))
+                .collect()
+        };
+        // Each pattern is anchored to the directory of the file it is in.
+        assert_eq!(
+            patterns(&plan.limits.deny_read_globs),
+            [
+                (p.clone(), "**/*.pem".to_owned()),
+                (p.clone(), "*.key".to_owned()),
+                (p.join("sub"), "*.env.local".to_owned()),
+            ]
+        );
+        assert_eq!(
+            patterns(&plan.limits.deny_write_globs),
+            [(p.clone(), "dist/*.map".to_owned())]
+        );
+        fs::write(p.join(".wicket.toml"), "[files]\nwrite_only = ['out/*']").unwrap();
+        let error = resolve(&home, &p, None, &["tool".into()], None)
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("write_only takes directories and files"));
+    }
+
     #[test]
     fn personal_setting_applies_to_npm_ci_and_local_rules_can_still_close_network() {
         let t = tempfile::tempdir().unwrap();

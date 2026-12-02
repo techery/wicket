@@ -67,10 +67,15 @@ searched for every credential the lab holds.
 | `grpc` | `@grpc/grpc-js` against etcd: the token of each call replaced in its metadata, rules that name methods, a refusal as a gRPC status, and a watch stream that reports a change while it is open. The token comes from a login outside the sandbox. |
 | `service_ports` | PostgreSQL and Redis on loopback ports for clients without socket support: `pg`, `psql` and `ioredis` sign in with the run's password, and a process outside the sandbox that lacks it is turned away, even with the server's real password. |
 | `tunnel_program` | A host reached through a program the launcher starts and stops, standing for `kubectl port-forward`. |
-| `ssh_through_the_socket` | Real `ssh` and `git` over the per-destination socket, up to the server's own "permission denied". |
+| `ssh_through_the_socket` | Real `ssh` and `git` through the proxy, up to the server's own "permission denied". A host that is not listed, and one that is refused, fail with the proxy's reason. A pattern with the port covers SSH. |
 | `other_runs_and_other_users` | Another local process, and another sandboxed run with general network access, cannot use a run's proxy. |
 | `forwarded_port` | An internal name pinned to a loopback port. |
 | `internal_name` | A name that resolves into private address space. Needs a runtime that gives containers such names (OrbStack does). |
+| `refused_and_asked` | A listed host that the account refuses, with its reason. A host in no list is asked about once, by a program, and its answer and reason reach the command. The same from the account's settings for a run without a profile. |
+| `live_lists` | Lists of hosts sent on `--control-fd` while `curl` retries: a host opens, then closes with a reason. A line that is no list changes nothing. A run without a profile gets its only hosts this way. |
+| `header_edits` | Headers a profile sets and removes on a host, one of them carrying a credential the command never sent, and a header stripped from the answer. |
+| `partial_masks` | An address with a password inside it, used by `curl` against the forge, and a signed token whose secret claim is masked while the rest stays readable. |
+| `jvm_through_the_proxy` | Java's `HttpURLConnection` through the proxy with the run's login and certificates, to an unopened and an opened host. Prints what `java.net.http` does with default settings. Needs a JDK (`WICKET_TEST_JDK`). |
 
 To run some scenarios alone, name them:
 

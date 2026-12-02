@@ -20,7 +20,9 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    pub fn start() -> Result<Self> {
+    /// `live`: print each distinct denial when the kernel reports it, and
+    /// not only the list once the command has ended.
+    pub fn start(live: bool) -> Result<Self> {
         let mut seed = [0u8; 8];
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut seed)
             .ok()
@@ -44,11 +46,22 @@ impl Monitor {
         let (ready, started) = mpsc::channel();
         let sink = lines.clone();
         let reader = thread::spawn(move || {
+            let mut shown = std::collections::BTreeSet::new();
             for line in BufReader::new(output).lines().map_while(Result::ok) {
                 // The stream prints this header once it is subscribed.
                 if line.starts_with("Filtering the log data") {
                     let _ = ready.send(());
-                } else if let Ok(mut all) = sink.lock() {
+                    continue;
+                }
+                if live {
+                    let entry = parse(&line)
+                        .filter(|(_, detail)| !noise(detail))
+                        .map(|(program, detail)| format!("{detail} ({program})"));
+                    if let Some(entry) = entry.filter(|entry| shown.insert(entry.clone())) {
+                        eprintln!("wicket: denied {entry}");
+                    }
+                }
+                if let Ok(mut all) = sink.lock() {
                     all.push(line);
                 }
             }
@@ -128,10 +141,19 @@ fn summarize(lines: &[String]) -> Vec<(String, usize)> {
         .collect()
 }
 
-pub fn print(denials: &[(String, usize)]) {
+/// The list at the end. With `live` each line was already shown when it
+/// happened, so only the count is.
+pub fn print(denials: &[(String, usize)], live: bool) {
     const SHOWN: usize = 40;
     if denials.is_empty() {
         eprintln!("wicket: the sandbox denied nothing during this run");
+        return;
+    }
+    if live {
+        eprintln!(
+            "wicket: the sandbox denied {} operations, each shown above when it happened",
+            denials.len()
+        );
         return;
     }
     eprintln!("wicket: the sandbox denied {} operations:", denials.len());

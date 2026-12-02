@@ -5,6 +5,7 @@ client under test run on this machine. Each scenario writes an account
 profile, runs a command inside the sandbox, and checks both what the command
 saw and what the service received.
 """
+import base64
 import json
 import os
 from pathlib import Path
@@ -987,23 +988,330 @@ def tunnel_program(t):
 
 
 def ssh_through_the_socket(t):
-    """SSH cannot sign in to a proxy, so each host the profile lists with a
-    port has a socket of the run's own, named by it."""
+    """SSH reads no proxy variable, so it is given a command that opens its
+    tunnel through the proxy with the run's login."""
     t.profile("ssh", f'allow_domains = ["git.corp.test:22"]\n[resolve]\n"git.corp.test" = "{t.info["git_ssh"]}"\n')
     quiet = "-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -T"
     attempt = lambda host: t.run("ssh", "sh", "-c", f'eval "$GIT_SSH_COMMAND {quiet} git@{host}" 2>&1; echo "status $?"')
     # The server's own refusal: the handshake went all the way through.
     reached = attempt("git.corp.test")
     assert "Permission denied (publickey" in reached.stdout, reached.stdout
-    # A host the profile does not list has no socket, and fails at once.
+    # A host the profile does not list fails at once, and the terminal shows
+    # the proxy's reason ahead of what ssh says.
     started = time.monotonic()
     refused = attempt("other.corp.test")
     assert "Permission denied" not in refused.stdout and "status 255" in refused.stdout, refused.stdout
+    assert "wicket: egress to other.corp.test:22 is not in allow_domains" in refused.stdout, refused.stdout
     assert time.monotonic() - started < 20
+    # A pattern with the port covers SSH as it covers anything else, and a
+    # refusal comes with its reason.
+    t.profile("sshwide", 'allow_domains = ["*.corp.test:22"]\n'
+              '[deny_domains]\n"old.corp.test" = "retired: clone from git.corp.test"\n'
+              f'[resolve]\n"git.corp.test" = "{t.info["git_ssh"]}"\n')
+    wide = lambda host: t.run("sshwide", "sh", "-c",
+                              f'eval "$GIT_SSH_COMMAND {quiet} git@{host}" 2>&1; echo "status $?"')
+    assert "Permission denied (publickey" in wide("git.corp.test").stdout
+    retired = wide("old.corp.test")
+    assert "wicket: egress to old.corp.test:22 is denied: retired: clone from git.corp.test" in retired.stdout, \
+        retired.stdout
     # Git uses the same route.
     listed = t.run("ssh", "sh", "-c", f'GIT_SSH_COMMAND="$GIT_SSH_COMMAND {quiet}" git ls-remote '
                    'ssh://git@git.corp.test/dev/app.git 2>&1; echo "status $?"', flags=("--apple-clt",))
     assert "Permission denied (publickey" in listed.stdout and "status 128" in listed.stdout, listed.stdout
+
+
+def pins(t):
+    """Every internal name at the loopback port the lab publishes it on."""
+    return "".join(f'"{host}" = "{address}"\n' for host, address in t.info["forward"].items())
+
+
+def refused_and_asked(t):
+    """A host can be refused whatever else names it, with a reason the
+    command is told. A host that no list names is asked about, once, while
+    the command waits for its connection."""
+    asked = t.home / "asked.log"
+    asker = t.home / "ask.sh"
+    asker.write_text('echo "$WICKET_ASK_HOST:$WICKET_ASK_PORT $WICKET_ASK_COMMAND $WICKET_ASK_PROJECT" >> '
+                     f'"{asked}"\n'
+                     'case "$WICKET_ASK_HOST" in\n'
+                     '  api.corp.test) exit 0 ;;\n'
+                     '  login.corp.test) echo "sign in on the portal"; exit 1 ;;\n'
+                     'esac\nexit 1\n')
+    doors = (f'ca_files = ["{t.ca}"]\nask = ["/bin/sh", "{asker}"]\n'
+             '[deny_domains]\n"git.corp.test" = "the forge moved:\\n use forge.corp.test"\n"*:8443" = ""\n'
+             f'[resolve]\n{pins(t)}')
+    t.profile("doors", 'allow_domains = ["git.corp.test", "api.corp.test:8443"]\n' + doors)
+    # Listed, and refused: the refusal decides, and says why.
+    refused = t.curl("doors", "https://git.corp.test/api/v1/version", expect=56)
+    assert "wicket: egress to git.corp.test:443 is denied: the forge moved: use forge.corp.test" in refused.stderr, \
+        refused.stderr
+    # A refusal without a host covers a whole port.
+    port = t.curl("doors", "https://api.corp.test:8443/", expect=56)
+    assert "wicket: egress to api.corp.test:8443 is in deny_domains" in port.stderr, port.stderr
+    assert not asked.exists(), asked.read_text()
+    # In no list: asked about, and the answer holds for the rest of the run.
+    twice = ('for n in 1 2; do curl -sS --max-time 20 -o /dev/null -w "%{http_code}\\n" '
+             'https://api.corp.test/asked; done')
+    allowed = t.run("doors", "sh", "-c", twice)
+    assert allowed.stdout == "200\n200\n", (allowed.stdout, allowed.stderr)
+    assert "wicket: egress to api.corp.test:443 was allowed when asked" in allowed.stderr, allowed.stderr
+    assert asked.read_text() == f"api.corp.test:443 sh {t.project}\n", asked.read_text()
+    # Whoever is asked may say why not, and the command is told.
+    why = t.curl("doors", "https://login.corp.test/", expect=56)
+    assert "wicket: egress to login.corp.test:443 was refused when asked: sign in on the portal" in why.stderr, \
+        why.stderr
+    plain = t.curl("doors", "https://other.corp.test/", expect=56)
+    assert "wicket: egress to other.corp.test:443 was refused when asked\n" in plain.stderr, plain.stderr
+    # A refused host is not a question.
+    assert "git.corp.test" not in asked.read_text(), asked.read_text()
+
+    # The account's own settings say the same for every run. A run that no
+    # profile and no rule gives a network then starts with none of its own,
+    # and each host is asked about.
+    settings = t.home / ".config/wicket/config.toml"
+    settings.write_text(f'[network]\nca_files = ["{t.ca}"]\nask = ["/bin/sh", "{asker}"]\n'
+                        f'[network.deny_domains]\n"git.corp.test" = "not from this machine"\n'
+                        f'[network.resolve]\n{pins(t)}')
+    try:
+        asked.unlink()
+        fetch = ["curl", "-sS", "--max-time", "20", "-o", "/dev/null", "-w", "%{http_code}"]
+        opened = t.bare("--", *fetch, "https://api.corp.test/unprofiled")
+        assert opened.stdout == "200" and "was allowed when asked" in opened.stderr, (opened.stdout, opened.stderr)
+        denied = t.bare("--", *fetch, "https://git.corp.test/api/v1/version", expect=56)
+        assert "is denied: not from this machine" in denied.stderr, denied.stderr
+        # Offline is still offline: nothing is asked.
+        before = asked.read_text()
+        offline = t.bare("--offline", "--", *fetch, "https://api.corp.test/unprofiled", expect=(5, 6, 7))
+        assert asked.read_text() == before and "asked" not in offline.stderr, offline.stderr
+    finally:
+        settings.unlink()
+
+
+def live_lists(t):
+    """Whoever started the run sends it new lists while the command runs,
+    and the next connection is held to them."""
+    t.profile("controlled", f'allow_domains = ["git.corp.test"]\nca_files = ["{t.ca}"]\n[resolve]\n{pins(t)}')
+    read, write = os.pipe()
+    script = (f'[ -e /dev/fd/{read} ] && echo "the command holds the channel"\n'
+              'probe() { curl -sS --max-time 10 -o /dev/null https://api.corp.test/live 2>/dev/null; }\n'
+              'n=0; until probe; do n=$((n+1)); [ $n -gt 150 ] && { echo never-opened; exit 3; }; sleep 0.2; done\n'
+              'echo opened\n'
+              'n=0; while probe; do n=$((n+1)); [ $n -gt 150 ] && { echo never-closed; exit 3; }; sleep 0.2; done\n'
+              'echo closed\n')
+    p = launch(t.home, t.project, ["--policy", "controlled", "--control-fd", str(read), "--", "sh", "-c", script],
+               pass_fds=(read,))
+    os.close(read)
+
+    def said():
+        # The harness that hosts the launcher prints a banner of its own.
+        while True:
+            line = p.stdout.readline()
+            if line.strip() not in ("", "running 1 test"):
+                return line
+
+    with os.fdopen(write, "w") as channel:
+        time.sleep(1.5)
+        # A line that is not a list changes nothing.
+        channel.write("open everything\n")
+        channel.write(json.dumps({"allow_domains": ["*"]}) + "\n")
+        channel.write(json.dumps({"allow_domains": ["git.corp.test", "api.corp.test"]}) + "\n")
+        channel.flush()
+        assert said() == "opened\n"
+        channel.write(json.dumps({"deny_domains": {"api.corp.test": "closed for the night"}}) + "\n")
+        channel.flush()
+        assert said() == "closed\n"
+    _, stderr = p.communicate(timeout=60)
+    assert p.returncode == 0, (p.returncode, stderr)
+    assert stderr.count("control: a line was not applied") == 2, stderr
+    assert "wicket: control: new lists (allow_domains: 2, deny_domains: as before)" in stderr, stderr
+    assert "wicket: control: new lists (allow_domains: as before, deny_domains: 1)" in stderr, stderr
+    assert "wicket: egress to api.corp.test:443 is not in allow_domains" in stderr, stderr
+    assert "wicket: egress to api.corp.test:443 is denied: closed for the night" in stderr, stderr
+
+    # Without a profile the run starts with nothing, and the lists are all
+    # it gets. The account's settings say how its names are reached.
+    settings = t.home / ".config/wicket/config.toml"
+    settings.write_text(f'[network]\nca_files = ["{t.ca}"]\n[network.resolve]\n{pins(t)}')
+    try:
+        read, write = os.pipe()
+        os.write(write, (json.dumps({"allow_domains": ["api.corp.test"]}) + "\n").encode())
+        os.close(write)
+        # The line was written before the run began, and waited for it.
+        fetch = ('sleep 1; curl -sS --max-time 20 -o /dev/null -w "%{http_code} " https://api.corp.test/first; '
+                 'curl -sS --max-time 20 -o /dev/null https://git.corp.test/api/v1/version; echo "git: $?"')
+        p = launch(t.home, t.project, ["--control-fd", str(read), "--", "sh", "-c", fetch], pass_fds=(read,))
+        os.close(read)
+        stdout, stderr = p.communicate(timeout=60)
+        assert stdout.strip().endswith("200 git: 56"), (stdout, stderr)
+        assert "egress to git.corp.test:443 is not in allow_domains" in stderr, stderr
+    finally:
+        settings.unlink()
+
+
+def header_edits(t):
+    """A profile sets and removes headers on a host's requests, and removes
+    them from its answers. A value that names a credential signs the command
+    in without the command sending anything."""
+    t.profile("edited", f'allow_domains = ["api.corp.test"]\nca_files = ["{t.ca}"]\n[resolve]\n{pins(t)}'
+              '[credentials.LAB_API_TOKEN]\nhosts = ["api.corp.test"]\n'
+              '[headers."api.corp.test"]\nremove = ["Cookie", "X-Debug"]\nstrip_response = ["Server"]\n'
+              '[headers."api.corp.test".set]\nAuthorization = "Bearer {LAB_API_TOKEN}"\nX-Team = "payments"\n')
+    real = os.environ["LAB_API_TOKEN"]
+    t.calls()
+    sent = t.curl("edited", "-D", "-", "-H", "Cookie: session=1", "-H", "X-Debug: 1", "-H", "X-Kept: yes",
+                  "-H", "Authorization: Bearer mine", "https://api.corp.test/edited")
+    assert sent.stdout.endswith("\n200"), sent.stdout
+    answer = sent.stdout.lower()
+    assert "\ncontent-type:" in answer and "\nserver:" not in answer, sent.stdout
+    (call,) = t.calls()
+    headers = call["headers"]
+    assert headers["authorization"] == f"Bearer {real}", headers
+    assert (headers["x-team"], headers["x-kept"]) == ("payments", "yes"), headers
+    assert "cookie" not in headers and "x-debug" not in headers, headers
+    assert real not in sent.stdout + sent.stderr
+    # What a profile may not write, and whom it may name.
+    for wrong, said in [
+        ('[headers."api.corp.test".set]\nHost = "git.corp.test"\n', "the proxy's own to write"),
+        ('[headers."api.corp.test".set]\nX-Key = "{OTHER}"\n', "not one of the profile's credentials"),
+        ('[headers."git.corp.test".set]\nX-Team = "payments"\n', "must also be listed"),
+        ('allow = ["git.corp.test"]\n', "unknown field"),
+    ]:
+        base = f'allow_domains = ["api.corp.test"]\nca_files = ["{t.ca}"]\n[resolve]\n{pins(t)}'
+        if wrong.startswith("allow ="):
+            # Nothing a profile says about headers is a project's to ask for.
+            (t.project / ".wicket.toml").write_text(
+                '[requests.curl]\nallow_domains = ["api.corp.test"]\n[requests.curl.headers."api.corp.test"]\n'
+                'remove = ["Cookie"]\n')
+            try:
+                refused = command(t.home, t.project, ["--", "curl", "https://api.corp.test/"], 2, t.secrets)
+            finally:
+                (t.project / ".wicket.toml").unlink()
+        else:
+            t.profile("misedited", base + '[credentials.LAB_API_TOKEN]\nhosts = ["api.corp.test"]\n' + wrong)
+            refused = t.run("misedited", "true", expect=2)
+        assert said in refused.stderr, (wrong, refused.stderr)
+
+
+def partial_masks(t):
+    """A value with a secret inside it is shown with the secret replaced and
+    the rest as it is. A signed token is shown as a token, with its secret
+    claims replaced."""
+    def part(fields):
+        return base64.urlsafe_b64encode(json.dumps(fields).encode()).rstrip(b"=").decode()
+    password = t.info["git"]["password"]
+    token = ".".join([part({"alg": "RS256", "kid": "lab"}),
+                      part({"iss": "https://login.corp.test", "sub": "dev", "jti": "jti-0123456789abcdef"}),
+                      part({"signature": "of the lab"})])
+    os.environ.update(LAB_GIT_URL=f"https://{t.info['git']['user']}:{password}@git.corp.test",
+                      LAB_ID_TOKEN=token)
+    try:
+        t.profile("shaped", f'allow_domains = ["git.corp.test", "api.corp.test"]\nca_files = ["{t.ca}"]\n'
+                  f'[resolve]\n{pins(t)}'
+                  '[credentials.LAB_GIT_URL]\nhosts = ["git.corp.test"]\n'
+                  '[credentials.LAB_ID_TOKEN]\nhosts = ["api.corp.test"]\n'
+                  "[masks.LAB_GIT_URL]\nextract = '://[^:/@]+:([^@]+)@'\n"
+                  '[masks.LAB_ID_TOKEN]\njwt = true\nclaims = ["jti"]\n')
+        t.calls()
+        shown = t.run("shaped", "sh", "-c",
+                      'printf "%s\\n%s\\n" "$LAB_GIT_URL" "$LAB_ID_TOKEN"; '
+                      'curl -sS --max-time 20 -w "\\n%{http_code}\\n" "$LAB_GIT_URL/api/v1/user"; '
+                      'curl -sS --max-time 20 -o /dev/null -H "Authorization: Bearer $LAB_ID_TOKEN" '
+                      'https://api.corp.test/token')
+        address, held, *rest = shown.stdout.splitlines()
+        # The address reads as one, with its password and nothing else replaced.
+        user, _, tail = address.removeprefix("https://").partition(":")
+        stand_in, _, host = tail.partition("@")
+        assert (user, host) == (t.info["git"]["user"], "git.corp.test") and stand_in.startswith("fake_value_"), address
+        # The forge took the real password, which the command never held.
+        assert rest[-1] == "200" and '"login":"dev"' in "".join(rest), rest
+        # The token reads as one, with its issuer and without its secret claim.
+        header, claims, signature = held.split(".")
+        decoded = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))
+        assert header == token.split(".")[0] and signature != token.split(".")[2], held
+        assert decoded["iss"] == "https://login.corp.test" and decoded["jti"].startswith("fake_value_"), decoded
+        (call,) = t.calls()
+        assert call["headers"]["authorization"] == f"Bearer {token}", call["headers"]
+        for secret in (password, token, "jti-0123456789abcdef"):
+            assert secret not in shown.stdout + shown.stderr
+        # A mask that would show the whole value is refused before the run.
+        t.profile("unshaped", f'allow_domains = ["git.corp.test"]\nca_files = ["{t.ca}"]\n'
+                  '[credentials.LAB_GIT_URL]\nhosts = ["git.corp.test"]\n'
+                  "[masks.LAB_GIT_URL]\nextract = 'token=([a-z]+)'\n")
+        nothing = t.run("unshaped", "true", expect=2)
+        assert "matches nothing in the value" in nothing.stderr and password not in nothing.stderr, nothing.stderr
+    finally:
+        del os.environ["LAB_GIT_URL"], os.environ["LAB_ID_TOKEN"]
+
+
+JVM_CLIENT = """
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+
+public class Fetch {
+    public static void main(String[] args) throws Exception {
+        String token = System.getenv("LAB_GIT_TOKEN");
+        for (String url : args) {
+            try {
+                HttpURLConnection call = (HttpURLConnection) new URI(url).toURL().openConnection();
+                if (token != null && url.endsWith("/user")) {
+                    call.setRequestProperty("Authorization", "token " + token);
+                }
+                String body;
+                try (InputStream in = call.getInputStream()) {
+                    body = new String(in.readAllBytes());
+                }
+                System.out.println("classic " + call.getResponseCode() + " " + body.trim());
+            } catch (Exception problem) {
+                System.out.println("classic failed: " + problem.getMessage());
+            }
+        }
+        // The newer client, as a program that builds one with defaults.
+        try {
+            HttpResponse<String> answer = HttpClient.newHttpClient().send(
+                    HttpRequest.newBuilder(new URI(args[0])).build(), HttpResponse.BodyHandlers.ofString());
+            System.out.println("newer " + answer.statusCode());
+        } catch (Exception problem) {
+            System.out.println("newer failed: " + problem);
+        }
+    }
+}
+"""
+
+
+def jvm_through_the_proxy(t):
+    """A JVM reads no proxy variable and has no setting for a proxy's
+    password. An agent the launcher names gives it the run's proxy, login
+    and certificates."""
+    jdk = os.environ.get("WICKET_TEST_JDK", "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home")
+    if not Path(jdk, "bin/java").exists():
+        print("skipped: jvm_through_the_proxy needs a JDK in WICKET_TEST_JDK")
+        return
+    jdk = str(Path(jdk).resolve())
+    (t.project / "Fetch.java").write_text(JVM_CLIENT)
+    t.profile("jvm", f'allow_domains = ["git.corp.test"]\nca_files = ["{t.ca}"]\n[resolve]\n{pins(t)}')
+    java = ("java", "Fetch.java")
+    plain = t.run("jvm", *java, "https://git.corp.test/api/v1/version", "https://api.corp.test/elsewhere",
+                  flags=("--toolchain", jdk))
+    lines = plain.stdout.splitlines()
+    # Through the proxy with the run's login, trusting the lab's authority.
+    assert lines[0].startswith('classic 200 {"version"'), (plain.stdout, plain.stderr)
+    # A host the profile does not list is refused by the proxy, by name.
+    assert lines[1].startswith("classic failed:") and "403" in lines[1], lines
+    assert "egress to api.corp.test:443 is not in allow_domains" in plain.stderr, plain.stderr
+    # The client of java.net.http takes the proxy and not its login, so a
+    # program that uses it has to be given one by its own author.
+    print("    java.net.http with default settings:", lines[2])
+    # A host the proxy opens: the JVM trusts the run's own authority, and
+    # the token it sends is the stand-in.
+    t.profile("jvmopened", f'allow_domains = ["git.corp.test"]\nca_files = ["{t.ca}"]\n[resolve]\n{pins(t)}'
+              '[credentials.LAB_GIT_TOKEN]\nhosts = ["git.corp.test"]\n')
+    opened = t.run("jvmopened", *java, "https://git.corp.test/api/v1/user", flags=("--toolchain", jdk))
+    assert opened.stdout.splitlines()[0].startswith("classic 200") and '"login":"dev"' in opened.stdout, \
+        (opened.stdout, opened.stderr)
 
 
 def forwarded_port(t):
@@ -1052,7 +1360,8 @@ with tempfile.TemporaryDirectory(dir="/private/tmp", prefix="wicket-lab-") as tm
     for scenario in [forward_proxy, masked_token_through_proxy, git_over_https, websocket, client_certificate,
                      secret_from_a_manager, rotated_secret, issued_tokens, postgres, redis, aws_signing,
                      http2, grpc, service_ports, tunnel_program, ssh_through_the_socket,
-                     other_runs_and_other_users, forwarded_port, internal_name]:
+                     other_runs_and_other_users, forwarded_port, internal_name, refused_and_asked,
+                     live_lists, header_edits, partial_masks, jvm_through_the_proxy]:
         if only and scenario.__name__ not in only:
             continue
         scenario(t)

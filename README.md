@@ -33,13 +33,13 @@ The check creates disposable files and verifies that a process can write to its 
 
 Wicket discovers Node and npm from active **mise** and **nvm** installations, with a fallback to the global mise Node installation. For another layout or a different language, pass an installation prefix containing `bin/` (for example, `wicket --toolchain /absolute/path/to/sdk -- my-tool --version`). The entire explicit prefix becomes readable. A Homebrew prefix is the exception: `--toolchain "$(brew --prefix)"` grants the installed software (`bin`, `Cellar`, `opt`, `lib` and similar) and the CA bundles, and leaves service configuration and data under `etc` and `var` unreadable. System tools such as `/bin/sh` work without a Node installation. `/usr/bin/git` and the other Apple developer shims need `--apple-clt`.
 
-The command starts with a fresh environment: a private `HOME` and `TMPDIR`, the sandbox `PATH`, and `LANG`. `TERM`, `COLORTERM`, `NO_COLOR`, `FORCE_COLOR` and `CI` are forwarded when set. Forward anything else by name, or set a value directly:
+The command starts with a fresh environment: a private `HOME` and `TMPDIR`, the sandbox `PATH`, and `LANG`. Programs built on Apple's Foundation, the Swift toolchain among them, are pointed at the same two directories: `CFFIXED_USER_HOME` names the private home, and the account's own temporary and cache directories under `/var/folders` are not disclosed. `TERM`, `COLORTERM`, `NO_COLOR`, `FORCE_COLOR` and `CI` are forwarded when set. Forward anything else by name, or set a value directly:
 
 ```sh
 NODE_ENV=production wicket --offline --env NODE_ENV --env LOG_LEVEL=debug -- npm run build
 ```
 
-Every forwarded variable is readable by the command and its children, so name credentials only when the command needs them. `HOME`, `TMPDIR`, `PATH`, `WICKET_*` and `DYLD_*` cannot be forwarded.
+Every forwarded variable is readable by the command and its children, so name credentials only when the command needs them. `HOME`, `CFFIXED_USER_HOME`, `TMPDIR`, `PATH`, `WICKET_*` and `DYLD_*` cannot be forwarded.
 
 ## Try an install without changing the checkout
 
@@ -89,7 +89,11 @@ apple_clt = true                # git, clang and the macOS SDK
 toolchains = ["/opt/homebrew"]
 git_write = true                # same as --git-write
 allow_pty = true                # same as --allow-pty
+allow_local_binding = true      # same as --allow-local-binding
+allow_apple_events = true       # same as --allow-apple-events
+allow_trust_service = true      # same as --allow-trust-service
 report_denials = true           # same as --report-denials
+live_denials = true             # same as --live-denials
 ```
 
 These apply to every Wicket run for the account, and a project file cannot set them. `~/.config`, `~/.config/wicket` and the files inside may be symlinks into a dotfiles checkout. Wicket refuses to run a project that contains the resolved settings.
@@ -111,7 +115,17 @@ network = "off"
 write_only = ["dist"]
 ```
 
-Paths are relative to the file defining the rule. Add the output directories your build actually uses. A project's command rules also apply when the tool is started by path, such as `/bin/sh` or `./node_modules/.bin/vite`. Account rules, which can grant access, match the bare command name only. Use `wicket explain -- npm run build` to see which rules apply. A checkout can narrow rights or request additional endpoints. A new grant requires approval from outside the checkout.
+Paths are relative to the file defining the rule. `deny_read` and `deny_write` also take patterns, for files that have a kind of name and no fixed place:
+
+```toml
+[files]
+deny_read = ["**/*.pem", "config/secrets/*.json"]
+deny_write = ["migrations/**"]
+```
+
+In a pattern, `*` stands for any run of characters inside one name, `?` for one character, `[a-c]` or `[!a-c]` for one of a set, and `**` alone between slashes for any number of directories. At the end, `**` is everything inside. Letters match in either case. What a pattern matches is denied with everything under it, a file of that name cannot be created, and a directory the pattern names on the way to a match (`config` and `config/secrets` above) cannot be renamed or removed. A pattern holds ASCII letters, digits, spaces and `._-+@,=~%#()!$&;:`. A trial run's copy leaves out the files that a `deny_read` pattern matches.
+
+Add the output directories your build actually uses. A project's command rules also apply when the tool is started by path, such as `/bin/sh` or `./node_modules/.bin/vite`. Account rules, which can grant access, match the bare command name only. Use `wicket explain -- npm run build` to see which rules apply. A checkout can narrow rights or request additional endpoints. A new grant requires approval from outside the checkout.
 
 For a local backend, create `~/.config/wicket/policies/dev.toml` with the endpoints your application needs:
 
@@ -124,7 +138,17 @@ connect_local = [5432]
 wicket --policy dev -- npm run dev
 ```
 
-This profile lets a compatible Node server listen on IPv4 loopback port 5173 and connect to a local database on port 5432. Wicket can also allocate a port per run, allow a specific Unix socket, or expose a fixed remote host and port through a private Unix-socket relay. The application must support the relevant transport. See the [configuration guide](docs/agent-guide.md) for examples, project requests, signed profiles, and corporate registries. A coding agent can read the guide for the installed version with `wicket guide`.
+This profile lets a Node server listen on IPv4 loopback port 5173 and connect to a local database on port 5432. Wicket opens the port itself and hands the listening socket to the command, so nothing in the sandbox can listen anywhere else. Node takes the socket without any setup, also when the server is started by npm, by a framework's command line that forks it (`next dev`), or by a watcher. Other servers need an option that accepts a ready socket, as shown [below](#native-compilers-test-workers-and-dev-servers).
+
+Where that is too narrow, one switch opens local ports as a whole:
+
+```sh
+wicket --offline --allow-local-binding --toolchain "$PYTHON_PREFIX" -- python3 -m http.server 8000
+```
+
+The command may then listen on any local port and connect to any port of this machine's loopback: a JVM, Go, Python or .NET server, a debugger, a test that starts its own server. Three things come with it. Seatbelt can name a port and not an address, so a server that binds every interface, as many do by default, can be reached from the network your Mac is on. The command can reach whatever else listens on loopback, a local database without a password included. And it can read the list of network interfaces. The same switch is `local_binding = true` in a profile and `allow_local_binding = true` under `[sandbox]`, and a project may ask for it in a request. Prefer `listen_local` and `connect_local` where the server can use them.
+
+ Wicket can also allocate a port per run, allow a specific Unix socket, or expose a fixed remote host and port through a private Unix-socket relay. The application must support the relevant transport. See the [configuration guide](docs/agent-guide.md) for examples, project requests, signed profiles, and corporate registries. A coding agent can read the guide for the installed version with `wicket guide`.
 
 To reach named hosts on the internet, list them in the profile:
 
@@ -134,9 +158,17 @@ allow_domains = ["api.example.com", "*.pkg.example.org", "db.example.net:5432"]
 
 The command gets no direct network and no DNS. Wicket runs a proxy on a loopback port, sets `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` to it, and the kernel allows that one port. An entry without a port covers HTTPS on 443 and plain HTTP on 80, and `*.` matches subdomains only. The proxy resolves each permitted name itself and refuses loopback, private and link-local addresses. TLS passes through unopened, so an allowed host can still receive anything the command can read, and a host that accepts uploads is an exit for data. Plain HTTP is read request by request, and each request is checked on its own.
 
-A loopback port is open to every process on the machine, so the proxy serves only a client that presents a secret made for the run. The secret is part of the address in `HTTPS_PROXY` (`http://wicket:…@127.0.0.1:PORT`), and a client that takes its proxy from the environment signs in without further setup. Tools that ignore the proxy variables fail closed. JVM tools do not read them and need their own proxy settings, the user name and password included.
+A loopback port is open to every process on the machine, so the proxy serves only a client that presents a secret made for the run. The secret is part of the address in `HTTPS_PROXY` (`http://wicket:…@127.0.0.1:PORT`), and a client that takes its proxy from the environment signs in without further setup. Tools that ignore the proxy variables fail closed.
 
-The same port speaks SOCKS5 by host name, with the secret as the password. A program that cannot sign in to a proxy gets a Unix socket instead: each entry that names one host and one port, such as `"github.com:22"`, has a socket named after it in a directory of the run's own. `GIT_SSH_COMMAND` points SSH at those sockets. The private home has no SSH keys, so this needs a key or agent you grant separately.
+A JVM reads none of these variables and has no setting for a proxy's password. Wicket names a small agent in `JAVA_TOOL_OPTIONS`, and every JVM of the run loads it before the program starts. The agent takes the proxy's address and login from `HTTPS_PROXY`, sets the JVM's proxy properties, and answers the proxy's request for a login. Where the run adds certificates, it also builds a trust store from the JVM's own authorities and those (see `WICKET_CA_FILE` below) and sets `javax.net.ssl.trustStore`. A property you pass with `-D` is left alone. This covers the JDK's classic client (`HttpURLConnection`), which Gradle's wrapper and many libraries use, and tools that read `https.proxyUser` and `https.proxyPassword`. A program that builds a `java.net.http.HttpClient` with default settings gets the proxy and not its login, and is answered `407`: such a client takes a login only from its own author. Each JVM prints one line, `Picked up JAVA_TOOL_OPTIONS`, on its standard error.
+
+Maven takes its proxy from its own settings file and from nowhere else, so the run's private home gets a `~/.m2/settings.xml` that names the proxy. A settings file of your own, passed with `-s`, takes its place, and then has to name the proxy itself. Gradle and Maven both fetch from Maven Central this way with no setup, once the profile lists the repositories: see [builds that fetch dependencies](#gradle-and-maven-builds-that-fetch-dependencies).
+
+The same port speaks SOCKS5 by host name, with the secret as the password.
+
+SSH reads no proxy variable either. `GIT_SSH_COMMAND` gives it a `ProxyCommand` that opens a tunnel through the proxy with the run's login, so SSH reaches the hosts the lists name with the port, such as `"github.com:22"` or `"*.corp.example:22"`. A refusal prints the proxy's reason ahead of what `ssh` says about a closed connection. The private home has no SSH keys, so this needs a key or agent you grant separately.
+
+A program that can do no more than connect gets a Unix socket instead: each entry that names one host and one port has a socket named `host:port` in the directory `WICKET_TUNNEL_DIR`. Whatever connects to it has a stream to that host.
 
 Two more fields make the proxy open the TLS of specific hosts, so it can act on each request:
 
@@ -148,7 +180,9 @@ read_only_domains = ["registry.example.org"]    # GET, HEAD and OPTIONS only
 hosts = ["api.example.com"]
 ```
 
-For those hosts Wicket creates a certificate authority for the run. Its key stays in the launcher's memory; its certificate goes into the scratch directory, and `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, `PIP_CERT`, `AWS_CA_BUNDLE` and `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH` point at it. The proxy sends each request on over a new TLS connection that it verifies against the public roots.
+Programs that verify certificates through the macOS trust service instead of a bundle cannot do so here: that service fetches addresses a certificate names, from outside the sandbox, so it stays closed in a run held to named hosts. Go 1.27 and later read the bundle once told to, and Wicket sets `GODEBUG=x509sslcertoverrideplatform=1` for that. pip on Python 3.10 and later needs `--env PIP_USE_DEPRECATED=legacy-certs`; Wicket does not set it, because an older pip refuses the value. Programs built with an older Go, and .NET programs, work with `--network`, where the trust service is open, or with `--allow-trust-service`, which opens it in a run held to named hosts. With that switch a server the command reaches can make this Mac connect to an address of the server's choosing, outside the lists, by naming it in a certificate. The service checks against the system's authorities, so it does not accept the certificate of a host whose TLS the proxy opens.
+
+For those hosts Wicket creates a certificate authority for the run. Its key stays in the launcher's memory, and its certificate goes into the scratch directory. `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, `PIP_CERT`, `AWS_CA_BUNDLE` and `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH` name a bundle of that certificate, the profile's `ca_files`, and the root certificates this Mac trusts. Every run with a proxy gets the bundle, also one that opens no host: the system's own `curl` and `git` would otherwise ask the trust service, which is closed, and fall back to an older list under `/etc/ssl` that lacks authorities sites have since moved to. `NODE_EXTRA_CA_CERTS` and `WICKET_CA_FILE` name the added certificates alone, for Node and for the JVM agent, which come with public roots of their own. The proxy sends each request on over a new TLS connection that it verifies against the public roots.
 
 A credential's real value is read from your environment and never enters the sandbox. The command sees `API_TOKEN=fake_value_…`. When that stand-in appears in a header or body of a request to one of the credential's hosts, the proxy writes the real value in its place. Sent to any other host, the stand-in stays as it is. A value the proxy cannot see, for example inside a compressed body, also goes out as the stand-in, so the request fails instead of leaking.
 
@@ -157,6 +191,76 @@ The answer is searched too: a real value that the host sends back, in a header o
 A stand-in is also replaced inside `Authorization: Basic`, where Git and many APIs put a token next to a user name, and in the query string, where the real value is percent-encoded.
 
 Hosts in neither field keep an unopened tunnel. A client that pins the server certificate cannot use an opened host.
+
+### A credential with a secret inside it
+
+Some values are more than one secret. A connection address holds a password between a user name and a host, and a program reads the rest of it. A signed token (JWT) is taken apart by the client before it is sent. For these, say which part is secret:
+
+```toml
+[credentials.SERVICE_URL]
+hosts = ["api.example.com"]
+
+[credentials.ID_TOKEN]
+hosts = ["api.example.com"]
+
+[masks.SERVICE_URL]
+extract = '://[^:/@]+:([^@]+)@'     # the first group is the secret part
+
+[masks.ID_TOKEN]
+jwt = true
+claims = ["jti"]                    # the secret claims; the others are shown
+```
+
+With `extract`, the command sees the value with a stand-in in place of each part the pattern's first group matches, and everything else as it is: `https://svc:fake_value_…@api.example.com`. With `jwt`, it sees a token of the same form: the real header, the real claims except the ones you list, and a signature that verifies nowhere. Without `claims` it sees an empty token with a far expiry and nothing of the real one. In every case the proxy puts the real value back in a request to the credential's hosts. A pattern that matches nothing in the value, or a token without any of the named claims, stops the launch, because the value would otherwise be shown whole. `[masks]` is the account's to write: what it leaves unmasked is shown to the command.
+
+### Headers a profile writes
+
+A profile can set and remove headers on every request to a host, and remove headers from its answers:
+
+```toml
+[headers."api.example.com"]
+remove = ["Cookie"]
+strip_response = ["Server"]
+
+[headers."api.example.com".set]
+X-Team = "payments"
+Authorization = "Bearer {API_TOKEN}"
+```
+
+The proxy opens the host's TLS to do this. A value may name one of the profile's credentials in braces. The header then carries the real value to that host, and the command does not have to send it: a tool with no setting for a token is signed in all the same. The credential must be one that goes to this host. Headers that frame a message or name its destination, such as `Host` and `Content-Length`, are the proxy's own.
+
+### Hosts refused, asked about, or added while the command runs
+
+Two settings decide about hosts besides `allow_domains`. They are the account's to write, in a profile or under `[network]` in the account's settings. And whoever starts Wicket can send it lists while the command runs.
+
+```toml
+ask = "dialog"                        # or a command, see below
+
+[deny_domains]
+"pastebin.com" = "Company policy: use paste.corp.example"
+"*.old.corp.example" = "retired, see the migration page"
+"*:25" = ""
+```
+
+`deny_domains` refuses a host whatever else names it, and tells the command why: `wicket: egress to pastebin.com:443 is denied: Company policy: use paste.corp.example`. An agent that reads the line knows what to do instead. It can also be a plain list of names. An entry without a port covers every port, `"*"` is every host, and `"*:25"` is one port everywhere.
+
+`ask` is for a host that neither list names. The command's connection waits while the question is put, once for each host of a run, and an answer of yes lasts until the run ends. `"dialog"` shows a dialog on this Mac with the host, the command and the project. A command is run outside the sandbox with `WICKET_ASK_HOST`, `WICKET_ASK_PORT`, `WICKET_ASK_COMMAND` and `WICKET_ASK_PROJECT` in its environment. It allows by ending with status 0, and what it prints otherwise is the reason the command is told. A run asks about 32 hosts at most. `--ask` turns the dialog on for one run:
+
+```sh
+wicket --ask -- curl -sS https://api.example.com/health
+```
+
+A run that has someone to ask needs no profile. It starts with no host allowed, and each one is asked about. `--offline` and `--network` are followed as written, and nothing is asked; `--ask` cannot be combined with them. So is a rule in the account's settings that sets a network for the command, unless the command line says `--ask`, which takes precedence over such a rule as `--network` does. A project file that turns the network off turns this off as well. A host approved this way gets an unopened tunnel and no credential.
+
+A program that starts Wicket can also send it new lists while the command runs:
+
+```sh
+wicket --control-fd 3 -- npm test 3< "$fifo"
+```
+
+Each line on the descriptor is one JSON object, such as `{"allow_domains": ["api.example.com"], "deny_domains": {"x.example.com": "why"}}`. A list that a line names replaces the run's list of that name, and the next connection is held to it. An open connection stays open. A line that does not parse is reported and changes nothing, and the end of the channel leaves the run under its last lists. The command is started without the descriptor. Hosts with rules, credentials or header edits are fixed when the run starts. `--control-fd` and `--ask` cannot be combined with `--require-signed-policy`, which holds a run to what a signed profile says.
+
+With `--network` the command connects by itself and no list applies.
 
 ### Request rules
 
@@ -369,7 +473,10 @@ wicket --policy web --toolchain "$PYTHON_PREFIX" -- sh -c \
 The port is in `WICKET_EPHEMERAL_PORT`. A test client inside the same launch
 also needs `connect_ephemeral = true` to call it. With several listeners,
 select the port-specific `WICKET_LISTEN_FD_<port>`. Each intermediate process
-must pass the descriptor to its child. See the [verified workloads and setup](tests/README.md#local-development-toolchains).
+must pass the descriptor to its child. Node does that by itself; a launcher of
+another kind may close it, and the server then reports that the socket did not
+reach it. A server that cannot take a ready socket at all needs
+`--allow-local-binding`, described [above](#give-each-project-the-permissions-it-needs). See the [verified workloads and setup](tests/README.md#local-development-toolchains).
 
 ## Native Gradle builds
 
@@ -397,6 +504,25 @@ before the build; use Gradle's `-g` with a dedicated project cache if it must
 survive successive runs. A project wrapper needs its distribution available
 offline. Avoid sharing a writable Gradle user home between concurrent runs
 under this profile, because the lock notification socket cannot receive packets.
+
+### Gradle and Maven builds that fetch dependencies
+
+The profile above is for a build whose dependencies are already on the machine. For a build that downloads them, list the repositories in a profile of their own:
+
+```toml
+# ~/.config/wicket/policies/central.toml
+allow_domains = ["repo.maven.apache.org"]
+```
+
+```sh
+wicket --policy central --toolchain "$JAVA_HOME" --toolchain "$MAVEN_HOME" --env JAVA_HOME -- mvn package
+wicket --policy central --allow-local-binding --toolchain "$JAVA_HOME" --toolchain "$GRADLE_HOME" --env JAVA_HOME \
+    -- gradle --no-daemon build
+```
+
+Neither tool needs a proxy setting. The JVM agent and the Maven settings file described [above](#give-each-project-the-permissions-it-needs) point them at the run's proxy, and a host the profile does not list is refused by name. Add the hosts of the other repositories your build names. Gradle talks to its build process over loopback ports, hence `--allow-local-binding`.
+
+The run's home is private, so every run downloads again unless the cache is in the project: `-Dmaven.repo.local=.m2repo` for Maven, `-g .gradle-home` for Gradle. Once the cache is filled, the same build runs with `--offline` in place of the profile and the tool's own offline switch, `mvn -o` or `gradle --offline`. Both ways are tested with Maven 3.10.2, Gradle 9.9.3 and OpenJDK 27 against Maven Central.
 
 ### Forked JUnit tests
 
@@ -475,6 +601,7 @@ notification while completing a build that has exclusive use of its cache.
 | `--audit-dir DIR --audit-job ID` | Per-run JSONL events in a private directory outside the project, including policy identity and child status. |
 | `--trial --trial-json FILE` | A machine-readable filesystem change report for a disposable run. Supply a new filename. |
 | `--report-denials` | After the run, the operations the kernel refused, such as `file-read-data /private/etc/passwd (cat)`. Read from the system log, which needs an administrator account. |
+| `--live-denials` | The same, each one on a line of its own when it happens (`wicket: denied file-read-data …`), about a second after the fact. What the proxy refuses is always shown at once, with its reason. |
 | `wicket doctor vite --port 5173` | Checks HTTP, the Vite WebSocket, and file-change delivery against an already running dev server. Run from its served root. |
 | `wicket inspect-secrets` | Suggests paths to exclude based on filenames, without reading secret values. |
 
@@ -482,8 +609,9 @@ notification while completing a build that has exclusive use of its cache.
 
 - **Files and credentials.** The project is readable and writable by default. Files named `.env`, `.env.*` and `.envrc` are protected, except the templates `.env.example`, `.env.sample` and `.env.template`. Writes to `.git` and `.wicket.toml` are denied in the project; repositories created in the private scratch space are writable. Files that another program runs or trusts later are read-only at any depth of the project: `.vscode/`, `.idea/`, `.mcp.json`, `.claude/settings.json`, `.claude/settings.local.json`, `.claude/{commands,agents,skills,hooks}/`, `.gitmodules`, `.gitconfig`, `.ripgreprc` and shell startup files. `--git-write` lets Git add, commit, stash, branch, merge and rebase in the project repository and its submodules. Hooks, `config`, `commondir`, `gitdir`, `remotes`, `info/attributes` and object alternates stay read-only, and `.git` itself cannot be renamed. Other project files stay writable, including `package.json` scripts and `node_modules`, so review the changes of an untrusted run or use `--trial`. `.git` stays readable so that Git works, which includes any token stored in a remote URL in `.git/config`. Add explicit restrictions for other project secrets, including credential-bearing config files. A pre-existing hard link can expose the same contents under another allowed name. Files and sockets you explicitly attach, including stdin/stdout/stderr redirections opened by the parent shell, convey access of their own.
 - **Dependencies and networking.** A matching digest establishes that bytes match the lockfile. Package reputation, vulnerability scanning, and revocation require separate controls. An allowed registry or service can still receive data available to the child. `--network` grants general outbound network access unless project policy narrows it. That is the network beyond this machine: whatever listens on loopback stays closed, because that is where databases without passwords, debugging ports and other runs' proxies live. Add `--connect-local PORT` for each local port the command needs, or use a profile. A service of this machine that listens on all interfaces is reachable at the machine's own address. Use `--offline` to explicitly close the network.
-- **Who may set what.** A project file can ask for hosts, local ports, plain relays, a credential's hosts, and a profile's services by name. It cannot say how the network is laid out, where a credential comes from, which programs the launcher runs, or what a service signs in with: with one of those keys the file does not parse. When a profile grants a project's request, the request's grants replace the profile's, and the account's rules, signatures and certificates stay in force for the hosts that remain.
+- **Who may set what.** A project file can ask for hosts, local ports, plain relays, a credential's hosts, and a profile's services by name. It cannot say how the network is laid out, where a credential comes from, which programs the launcher runs, what a service signs in with, which hosts are refused, who is asked about a host, which headers are written, or how much of a credential is shown: with one of those keys the file does not parse. When a profile grants a project's request, the request's grants replace the profile's, and the account's rules, signatures and certificates stay in force for the hosts that remain.
 - **Pseudo-terminals.** `--allow-pty` lets the command allocate terminals of its own, as `expect`, `script` and tmux do. It cannot open a terminal that already exists, and cannot push input into any terminal.
+- **Other applications.** A sandboxed command cannot open a file, a URL or an application through Launch Services, and cannot send Apple Events. `--allow-apple-events` allows both, for a tool that ends by opening a browser or a report. What is opened that way is started by the system outside the sandbox, with your account's full access, so the switch removes the boundary for a command that chooses to use it. macOS still asks for your consent before one application may control another.
 - **Terminal.** A command started from a terminal can open `/dev/tty` and receives Ctrl-C once, directly from the terminal. Wicket relays `SIGTERM` and signals sent to it with `kill`. A `SIGINT` sent by a long-running process in another terminal session looks like a keypress and is not relayed; use `SIGTERM` there.
 - **Scope.** Wicket protects processes launched through it. A user who controls their shell can invoke another binary directly. Signed profiles support managed workflows. Machine-wide enforcement, resource quotas, and complete system-call auditing are outside its scope. Trial mode discards its project copy, while writes to authorized external services and databases can persist.
 - **Platform.** Runtime enforcement requires macOS Seatbelt. Linux and Windows have no Wicket enforcement backend. Run `wicket --check` on each target Mac after system upgrades. The [design notes](DESIGN.md) describe the enforcement boundary and the trusted components.

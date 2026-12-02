@@ -157,6 +157,18 @@ impl HostRule {
     pub fn matches(&self, host: &str, port: u16, default_port: u16) -> bool {
         self.port.unwrap_or(default_port) == port && self.names(host)
     }
+
+    /// Whether this rule names every host that `other` names, on the same
+    /// port.
+    pub fn covers(&self, other: &HostRule, default_port: u16) -> bool {
+        self.port.unwrap_or(default_port) == other.port.unwrap_or(default_port)
+            && match (self.subdomains, other.subdomains) {
+                (false, false) => self.host == other.host,
+                (false, true) => false,
+                (true, false) => self.names(&other.host),
+                (true, true) => self.host == other.host || self.names(&other.host),
+            }
+    }
 }
 
 pub fn permitted(rules: &[HostRule], host: &str, port: u16, default_port: u16) -> bool {
@@ -755,6 +767,25 @@ mod tests {
                 "{host}:{port}"
             );
         }
+    }
+
+    #[test]
+    fn one_entry_covers_another_when_it_names_all_of_its_hosts() {
+        let rule = |entry: &str| HostRule::parse(entry).unwrap();
+        let covers = |outer: &str, inner: &str| rule(outer).covers(&rule(inner), 443);
+        assert!(covers("api.example.com", "api.example.com"));
+        assert!(covers("api.example.com", "api.example.com:443"));
+        assert!(!covers("api.example.com", "api.example.com:8443"));
+        assert!(!covers("api.example.com", "*.api.example.com"));
+        assert!(!covers("api.example.com", "www.example.com"));
+        assert!(covers("*.example.com", "api.example.com"));
+        assert!(covers("*.example.com", "*.example.com"));
+        assert!(covers("*.example.com", "*.eu.example.com"));
+        assert!(covers("*.example.com:8443", "a.example.com:8443"));
+        // The pattern is over subdomains, and the name itself is not one.
+        assert!(!covers("*.example.com", "example.com"));
+        assert!(!covers("*.eu.example.com", "*.example.com"));
+        assert!(!covers("*.example.com", "badexample.com"));
     }
 
     #[test]

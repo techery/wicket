@@ -22,6 +22,9 @@ use std::{
 use tempfile::TempDir;
 
 const HELPER: &str = "--internal-trial-helper";
+// Marks where the helper's denied paths end and its patterns begin. No
+// path is spelled this way: the paths are absolute.
+const PATTERNS: &str = "--patterns";
 type Manifest = BTreeMap<String, String>;
 
 pub fn is_helper(args: &[OsString]) -> bool {
@@ -51,6 +54,7 @@ impl Trial {
         let exe = policy::canonical(&env::current_exe()?)?;
         let limits = Limits {
             deny_read: plan.limits.deny_read.clone(),
+            deny_read_globs: plan.limits.deny_read_globs.clone(),
             ..Default::default()
         };
         let mut args = policy::arguments(
@@ -69,6 +73,11 @@ impl Trial {
         ]);
         args.extend_from_slice(options);
         args.extend(limits.deny_read.into_iter().map(OsString::from));
+        // Then the patterns, each as its directory and its text.
+        args.push(PATTERNS.into());
+        for glob in limits.deny_read_globs {
+            args.extend([glob.base.into_os_string(), glob.pattern.into()]);
+        }
         ensure!(
             process::run(args, vec!["WICKET_TRIAL_HELPER=1".into()])? == 0,
             "trial {phase} failed"
@@ -125,6 +134,22 @@ impl Trial {
         for denied in [&mut plan.limits.deny_read, &mut plan.limits.deny_write] {
             denied.extend(denied.clone().iter().map(|p| relocate(p)));
         }
+        for denied in [
+            &mut plan.limits.deny_read_globs,
+            &mut plan.limits.deny_write_globs,
+        ] {
+            for glob in denied.clone() {
+                // A pattern is relative to its directory. One anchored
+                // above the project would mean something else in the copy.
+                ensure!(
+                    glob.base.starts_with(old),
+                    "--trial cannot carry the pattern {:?} of {:?} into the copy: write it in the project's own settings",
+                    glob.pattern,
+                    glob.base
+                );
+                denied.insert(glob.rebased(relocate(&glob.base)));
+            }
+        }
         plan.limits.deny_read.insert(old.clone());
         plan.root = new;
         Ok(())
@@ -155,17 +180,34 @@ fn fingerprint(file: &Path) -> Result<String> {
     Ok(crate::hex::encode(hash.finish()))
 }
 
+// What a snapshot leaves out: the denied paths, and what the denied
+// patterns match.
+struct Denied {
+    paths: BTreeSet<PathBuf>,
+    patterns: Vec<crate::glob::Glob>,
+}
+
+impl Denied {
+    fn covers(&self, path: &Path) -> bool {
+        self.paths.iter().any(|d| path.starts_with(d))
+            || self.patterns.iter().any(|glob| {
+                path.strip_prefix(&glob.base)
+                    .is_ok_and(|below| glob.matches(below))
+            })
+    }
+}
+
 fn walk(
     root: &Path,
     rel: &Path,
     dest: Option<&Path>,
-    denied: &BTreeSet<PathBuf>,
+    denied: &Denied,
     files: &mut Manifest,
 ) -> Result<()> {
     for e in fs::read_dir(root.join(rel))? {
         let e = e?;
         let path = e.path();
-        if hidden(&e.file_name()) || denied.iter().any(|d| path.starts_with(d)) {
+        if hidden(&e.file_name()) || denied.covers(&path) {
             continue;
         }
         let rel = rel.join(e.file_name());
@@ -221,7 +263,22 @@ pub fn helper(mut args: impl Iterator<Item = OsString>) -> Result<u8> {
         full = args.next().is_some_and(|a| a == "full");
         json = args.next().is_some_and(|a| a == "json");
     }
-    let denied: BTreeSet<PathBuf> = args.map(PathBuf::from).collect();
+    let mut denied = Denied {
+        paths: BTreeSet::new(),
+        patterns: Vec::new(),
+    };
+    for path in args.by_ref() {
+        if path == PATTERNS {
+            break;
+        }
+        denied.paths.insert(path.into());
+    }
+    while let (Some(base), Some(pattern)) = (args.next(), args.next()) {
+        let pattern = pattern.to_str().context("a pattern is text")?.to_owned();
+        denied
+            .patterns
+            .push(crate::glob::Glob::new(base.into(), &pattern)?);
+    }
     let before = dir.join("before.json");
     let mut files = Manifest::new();
     let dest = dir.join("project");

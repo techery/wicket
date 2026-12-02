@@ -22,6 +22,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 rcgen.workspace = true
+regex-lite.workspace = true
 ring.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

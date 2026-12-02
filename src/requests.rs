@@ -30,6 +30,11 @@ fn capabilities(profile: &Grants) -> BTreeSet<String> {
     if profile.private_ipc {
         values.insert("private_ipc (per-run Unix sockets)".into());
     }
+    if profile.local_binding {
+        values.insert(
+            "local_binding (listen on any local port, connect to any loopback port)".into(),
+        );
+    }
     if profile.gradle_test_workers {
         values.insert("gradle_test_workers (per-run Unix sockets)".into());
     }
@@ -164,6 +169,31 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_plain_switch_for_local_ports_is_granted_only_by_a_profile_that_has_it() {
+        let asked = Grants {
+            local_binding: true,
+            ..Grants::default()
+        };
+        // Single ports, however many, are not the switch.
+        let ports = Grants {
+            listen_local: [5173].into(),
+            connect_local: [5432].into(),
+            ..Grants::default()
+        };
+        let mut req =
+            Request::new("project/.wicket.toml".into(), "test".into(), asked.clone()).unwrap();
+        req.check("ports".into(), &ports);
+        assert!(req.approval.is_none());
+        assert!(
+            req.missing
+                .iter()
+                .any(|missing| missing.starts_with("local_binding "))
+        );
+        req.check("open".into(), &asked);
+        assert_eq!(req.approval.as_deref(), Some("open"));
+    }
 
     #[test]
     fn private_ipc_is_explicit_and_independent_of_host_endpoints() {

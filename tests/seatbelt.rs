@@ -82,12 +82,37 @@ fn forwarded_variables_standard_stream_paths_and_account_lookup_work() {
     for reserved in [
         "PATH",
         "HOME=/elsewhere",
+        "CFFIXED_USER_HOME=/elsewhere",
         "WICKET_LISTEN_FD=9",
         "DYLD_INSERT_LIBRARIES",
     ] {
         let refused = wicket(&["--offline", "--env", reserved, "--", "true"]);
         assert_eq!(refused.status.code(), Some(2), "{reserved}");
     }
+}
+
+#[test]
+fn the_directories_a_command_is_told_of_are_the_runs_own() {
+    let project = tempfile::tempdir().unwrap();
+    // The system can name the account's own temporary and cache directories
+    // under /var/folders, and Foundation and the compilers ask it before
+    // they look at TMPDIR or HOME. A command may not touch those, so what it
+    // is told has to be the directories of its run, or nothing.
+    success(run(
+        project.path(),
+        &[
+            "--offline",
+            "--",
+            "sh",
+            "-c",
+            r#"
+        test "$CFFIXED_USER_HOME" = "$HOME" &&
+        test "$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)" = "$TMPDIR" &&
+        ! /usr/bin/getconf DARWIN_USER_CACHE_DIR 2>/dev/null &&
+        echo x > "$TMPDIR/probe" && echo x > "$HOME/probe"
+    "#,
+        ],
+    ));
 }
 
 #[test]
@@ -238,6 +263,59 @@ fn general_network_access_does_not_include_this_machines_own_ports() {
         String::from_utf8_lossy(&alone.stderr)
             .contains("--connect-local goes with general network access"),
         "{alone:?}"
+    );
+}
+
+#[test]
+fn the_plain_switch_lets_a_command_listen_and_reach_this_machines_ports() {
+    let project = tempfile::tempdir_in("/private/tmp").unwrap();
+    // Something that listens on loopback already, as a local database does.
+    let theirs = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let theirs = (theirs.local_addr().unwrap().port().to_string(), theirs);
+    // A port for the command's own listener.
+    let own = {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        free.local_addr().unwrap().port()
+    };
+    // The command listens, connects to itself, then to the other listener.
+    let script = format!(
+        "/usr/bin/nc -l 127.0.0.1 {own} >/dev/null & sleep 1; \
+         /usr/bin/nc -z -G 3 127.0.0.1 {own} && /usr/bin/nc -z -G 3 127.0.0.1 {}",
+        theirs.0
+    );
+    let with = |flags: &[&str]| {
+        let args: Vec<&str> = flags
+            .iter()
+            .copied()
+            .chain(["--", "sh", "-c", script.as_str()])
+            .collect();
+        run(project.path(), &args)
+    };
+    // Neither mode opens a local port by itself.
+    assert!(!with(&["--offline"]).status.success());
+    assert!(!with(&["--network"]).status.success());
+    // The switch does, whatever the mode.
+    success(with(&["--offline", "--allow-local-binding"]));
+    success(with(&["--network", "--allow-local-binding"]));
+    // The resolved policy names it, and only when it is on.
+    let resolved = |flags: &[&str]| {
+        let args: Vec<&str> = ["explain", "--json"]
+            .into_iter()
+            .chain(flags.iter().copied())
+            .chain(["--", "true"])
+            .collect();
+        let preview: serde_json::Value =
+            serde_json::from_slice(&success(run(project.path(), &args))).unwrap();
+        preview["resolved"].clone()
+    };
+    assert_eq!(
+        resolved(&["--offline", "--allow-local-binding"])["allow_local_binding"],
+        true
+    );
+    assert!(
+        resolved(&["--offline"])
+            .get("allow_local_binding")
+            .is_none()
     );
 }
 
@@ -461,6 +539,263 @@ fn registry_mode_is_exclusive_and_cleans_up_the_broker() {
     let socket = Path::new(OsStr::from_bytes(&output));
     assert!(socket.is_absolute());
     assert!(!socket.parent().unwrap().exists());
+}
+
+#[test]
+fn patterns_deny_files_by_the_kind_of_name_they_have() {
+    let temp = tempfile::tempdir_in("/private/tmp").unwrap();
+    // A directory name that would end a string in the profile, if it were
+    // written there.
+    let root = temp.path().canonicalize().unwrap().join("my \"app\" (1)");
+    for dir in ["secrets", "a/b", "locked/in", "vendor/x/private"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for (file, text) in [
+        ("secrets/db.json", "canary"),
+        ("a/b/key.pem", "canary"),
+        ("a/b/readme.txt", "plain"),
+        ("top.PEM", "canary"),
+        ("locked/in/kept.txt", "kept"),
+        ("vendor/x/private/token", "canary"),
+        ("vendor/x/public.txt", "plain"),
+    ] {
+        fs::write(root.join(file), text).unwrap();
+    }
+    fs::write(
+        root.join(".wicket.toml"),
+        "[files]\ndeny_read = ['**/*.pem', 'secrets/*.json', 'vendor/*/private']\ndeny_write = ['locked/**']\n",
+    )
+    .unwrap();
+    let script = r#"
+        say() { if "$@" >/dev/null 2>&1; then echo "$* -> ok"; else echo "$* -> denied"; fi; }
+        say cat secrets/db.json
+        say cat a/b/key.pem
+        say cat top.PEM
+        say cat vendor/x/private/token
+        say cat a/b/readme.txt
+        say cat vendor/x/public.txt
+        say cat locked/in/kept.txt
+        say touch made.pem
+        say touch a/b/made.txt
+        say mv a/b/key.pem a/b/key.txt
+        say ln a/b/key.pem a/b/linked.txt
+        say mv secrets public
+        say mv vendor/x vendor/y
+        say mv a/b a/c
+        say cat a/c/key.pem
+        say touch locked/in/kept.txt
+        say touch locked/new.txt
+        say mv locked unlocked
+    "#;
+    let seen = String::from_utf8(success(run(
+        &root,
+        &["--offline", "--", "sh", "-c", script],
+    )))
+    .unwrap();
+    let outcome: Vec<&str> = seen
+        .lines()
+        .map(|line| line.rsplit_once(" -> ").unwrap().1)
+        .collect();
+    assert_eq!(
+        outcome,
+        [
+            // What a pattern matches cannot be read, at any depth it says,
+            // in either case of letters, with everything under it.
+            "denied", "denied", "denied", "denied", // What it does not match can.
+            "ok", "ok", "ok",
+            // A new file with such a name cannot be made. Others can.
+            "denied", "ok",
+            // A match cannot be renamed or linked out from under its name.
+            "denied", "denied",
+            // Nor can a directory the pattern names on the way to it.
+            "denied", "denied",
+            // A directory it does not name can move: the name still matches.
+            "ok", "denied",
+            // Everything inside a write-denied directory is read-only, and
+            // the directory stays where it is.
+            "denied", "denied", "denied",
+        ],
+        "{seen}"
+    );
+    // A trial copy is made without what the patterns match.
+    let trial = run(
+        &root,
+        &[
+            "--offline",
+            "--trial",
+            "--",
+            "sh",
+            "-c",
+            "test ! -e top.PEM && test ! -e a/c/key.pem && test ! -e secrets/db.json && test -e a/c/readme.txt",
+        ],
+    );
+    assert!(trial.status.success(), "{trial:?}");
+    // The preview names each pattern with its directory.
+    let preview: serde_json::Value = serde_json::from_slice(&success(run(
+        &root,
+        &["explain", "--json", "--offline", "--", "true"],
+    )))
+    .unwrap();
+    let named = |key: &str| -> Vec<String> {
+        preview["resolved"][key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                assert_eq!(entry["under"], root.to_str().unwrap());
+                entry["pattern"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    };
+    assert_eq!(
+        named("deny_read_patterns"),
+        ["**/*.pem", "secrets/*.json", "vendor/*/private"]
+    );
+    assert_eq!(named("deny_write_patterns"), ["locked/**"]);
+    // A run without patterns says nothing of them, so its digest is as it was.
+    let plain = tempfile::tempdir().unwrap();
+    let preview: serde_json::Value = serde_json::from_slice(&success(run(
+        plain.path(),
+        &["explain", "--json", "--offline", "--", "true"],
+    )))
+    .unwrap();
+    assert!(preview["resolved"].get("deny_read_patterns").is_none());
+    // What is no pattern, and where a pattern has no meaning.
+    for (settings, said) in [
+        ("[files]\ndeny_read = ['../*.pem']", "no '..'"),
+        ("[files]\ndeny_read = ['**']", "besides **"),
+        ("[files]\ndeny_read = ['a{b,c}*']", "is none of them"),
+        (
+            "[files]\nwrite_only = ['out/*']",
+            "write_only takes directories and files",
+        ),
+    ] {
+        fs::write(root.join(".wicket.toml"), settings).unwrap();
+        let refused = run(&root, &["--offline", "--", "true"]);
+        assert_eq!(refused.status.code(), Some(2), "{settings}");
+        let error = String::from_utf8(refused.stderr).unwrap();
+        assert!(error.contains(said), "{settings}: {error}");
+    }
+}
+
+#[test]
+fn denials_are_shown_while_the_command_runs() {
+    let project = tempfile::tempdir().unwrap();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    let output = run(
+        project.path(),
+        &[
+            "--offline",
+            "--live-denials",
+            "--",
+            "sh",
+            "-c",
+            // The log trails the event, so the command goes on for a while
+            // before it says it is still there.
+            r#"cat "$1" 2>/dev/null; cat "$1" 2>/dev/null; sleep 4; echo "still running" >&2"#,
+            "probe",
+            outside.path().to_str().unwrap(),
+        ],
+    );
+    let report = String::from_utf8(output.stderr.clone()).unwrap();
+    success(output);
+    let path = outside.path().canonicalize().unwrap();
+    let line = format!("wicket: denied file-read-data {} (cat)\n", path.display());
+    // Once, when it happened, and not at the end.
+    assert_eq!(report.matches(&line).count(), 1, "{report}");
+    assert!(
+        report.find(&line).unwrap() < report.find("still running").unwrap(),
+        "{report}"
+    );
+    assert!(
+        report.contains("each shown above when it happened"),
+        "{report}"
+    );
+}
+
+#[test]
+fn opening_an_application_takes_the_switch_that_allows_it() {
+    let temp = tempfile::tempdir_in("/private/tmp").unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    // An application that is a script: it leaves a mark and ends. The
+    // system starts it, outside any sandbox.
+    let bundle = root.join("Probe.app/Contents");
+    fs::create_dir_all(bundle.join("MacOS")).unwrap();
+    fs::write(
+        bundle.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>probe</string>
+<key>CFBundleIdentifier</key><string>dev.wicket.test.opened</string>
+<key>CFBundleName</key><string>Probe</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSUIElement</key><true/>
+</dict></plist>
+"#,
+    )
+    .unwrap();
+    let program = bundle.join("MacOS/probe");
+    fs::write(
+        &program,
+        "#!/bin/sh\necho opened >> \"$(dirname \"$0\")/../../../mark\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let mark = root.join("mark");
+    let marked = |expected: usize| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let count = fs::read_to_string(&mark).map_or(0, |text| text.lines().count());
+            if count >= expected || Instant::now() > deadline {
+                return count;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    // Where nothing can open an application at all, such as a session
+    // without a desktop, there is nothing to compare.
+    let direct = Command::new("/usr/bin/open")
+        .args(["-g", "-W"])
+        .arg(root.join("Probe.app"))
+        .output()
+        .unwrap();
+    if !direct.status.success() || marked(1) != 1 {
+        eprintln!("skipped: this session cannot open applications");
+        return;
+    }
+    let open = ["--", "/usr/bin/open", "-g", "-W", "Probe.app"];
+    let closed = run(&root, &[&["--offline"][..], &open].concat());
+    assert!(!closed.status.success(), "{closed:?}");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(marked(1), 1, "opened without the switch");
+    success(run(
+        &root,
+        &[&["--offline", "--allow-apple-events"][..], &open].concat(),
+    ));
+    assert_eq!(marked(2), 2, "not opened with the switch");
+    // The resolved policy names the switch, and only when it is on.
+    let resolved = |flags: &[&str]| {
+        let args: Vec<&str> = ["explain", "--json"]
+            .into_iter()
+            .chain(flags.iter().copied())
+            .chain(["--", "true"])
+            .collect();
+        let preview: serde_json::Value =
+            serde_json::from_slice(&success(run(&root, &args))).unwrap();
+        preview["resolved"].clone()
+    };
+    assert_eq!(
+        resolved(&["--allow-apple-events"])["allow_apple_events"],
+        true
+    );
+    assert!(resolved(&[]).get("allow_apple_events").is_none());
+    // The same for the switch that opens the system's trust service.
+    assert_eq!(
+        resolved(&["--allow-trust-service"])["allow_trust_service"],
+        true
+    );
+    assert!(resolved(&[]).get("allow_trust_service").is_none());
 }
 
 #[test]

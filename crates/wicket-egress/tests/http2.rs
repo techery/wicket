@@ -39,7 +39,7 @@ use tokio_rustls::{
         },
     },
 };
-use wicket_egress::{Config, Egress, Keyring, Tokens};
+use wicket_egress::{Config, Egress, HeaderEdits, Keyring, Mask, Tokens};
 use wicket_net::{Network, Settings};
 
 const HOST: &str = "grpc.example.test";
@@ -197,6 +197,16 @@ fn certificates(dir: &Path, offer: &[&[u8]]) -> (PathBuf, Arc<ServerConfig>) {
     (file, Arc::new(config))
 }
 
+/// What a profile may say besides its hosts and rules: further
+/// credentials, each with its real value, how some of them are shown, and
+/// headers to set or remove.
+#[derive(Default)]
+struct More {
+    credentials: Vec<(&'static str, &'static str)>,
+    masks: BTreeMap<String, Mask>,
+    headers: BTreeMap<String, HeaderEdits>,
+}
+
 /// One proxy in front of one server.
 struct Stand {
     egress: Egress,
@@ -226,6 +236,11 @@ impl Stand {
 
     /// The same, with the host as one that issues tokens if `issuer`.
     async fn with(speaks: &[&[u8]], rules: &[&str], issuer: bool) -> Self {
+        Self::built(speaks, rules, issuer, More::default()).await
+    }
+
+    /// The same, with what a profile may say besides.
+    async fn built(speaks: &[&[u8]], rules: &[&str], issuer: bool, more: More) -> Self {
         let dir = tempfile::tempdir_in("/private/tmp").unwrap();
         let (authority, config) = certificates(dir.path(), speaks);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -255,13 +270,22 @@ impl Stand {
             &tokio::runtime::Handle::current(),
             Config {
                 allow: &hosts,
+                deny: &BTreeMap::new(),
+                ask: None,
                 read_only: &BTreeSet::new(),
                 rules: &ruled,
-                credentials: &[("API_TOKEN".to_owned(), hosts.clone())].into(),
+                credentials: &std::iter::once("API_TOKEN")
+                    .chain(more.credentials.iter().map(|(name, _)| *name))
+                    .map(|name| (name.to_owned(), hosts.clone()))
+                    .collect(),
+                masks: &more.masks,
+                headers: &more.headers,
                 aws: None,
                 tokens: &issuers,
                 network: Arc::new(network),
-                keyring: &Keyring::holding([("API_TOKEN", REAL)]),
+                keyring: &Keyring::holding(
+                    std::iter::once(("API_TOKEN", REAL)).chain(more.credentials.iter().copied()),
+                ),
                 scratch: dir.path(),
                 report: Arc::new(|_| {}),
             },
@@ -667,5 +691,169 @@ async fn a_grpc_answer_from_a_host_that_issues_tokens_is_passed_on_whole() {
         collected.to_bytes(),
         message(format!("Bearer {hidden}").as_bytes())
     );
+    stand.egress.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_profile_sets_and_removes_headers_and_signs_the_command_in_without_its_help() {
+    const KEY: &str = "service-key-0123456789abcdef";
+    let edits = HeaderEdits {
+        set: [
+            ("Authorization", "Bearer {SERVICE_KEY}"),
+            ("X-Team", "payments"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .into(),
+        remove: ["Cookie".to_owned()].into(),
+        strip_response: ["X-Seen".to_owned()].into(),
+    };
+    let more = More {
+        credentials: vec![("SERVICE_KEY", KEY)],
+        headers: [(HOST.to_owned(), edits)].into(),
+        ..More::default()
+    };
+    let stand = Stand::built(&[b"h2", b"http/1.1"], &[], false, more).await;
+    let held = variable(&stand.egress, "SERVICE_KEY");
+    assert_ne!(held, KEY);
+    for offer in [&b"http/1.1"[..], b"h2"] {
+        let (tls, chosen) = stand.tunnel(&[offer]).await;
+        assert_eq!(chosen.as_deref(), Some(offer));
+        // The command sends what it likes. It was told nothing of the key.
+        let mut request = match offer {
+            b"h2" => Request::get(format!("https://{HOST}/plain")),
+            _ => Request::get("/plain").header(header::HOST, HOST),
+        }
+        .header(header::AUTHORIZATION, "Bearer mine")
+        .header(header::COOKIE, "session=1")
+        .header("x-kept", "as sent")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+        request
+            .headers_mut()
+            .append(header::COOKIE, HeaderValue::from_static("other=2"));
+        let response = match offer {
+            b"h2" => http2(tls).await.send_request(request).await.unwrap(),
+            _ => http1(tls).await.send_request(request).await.unwrap(),
+        };
+        assert_eq!(response.status(), 200);
+        // The host names what it saw in a header, which the profile strips.
+        assert!(!response.headers().contains_key("x-seen"));
+        // And echoes it in the body, where the real key is covered again.
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, format!("Bearer {held}").as_bytes());
+        let seen = stand.seen();
+        let call = seen.last().unwrap();
+        assert_eq!(
+            call.headers[header::AUTHORIZATION].to_str().unwrap(),
+            format!("Bearer {KEY}")
+        );
+        assert_eq!(call.headers["x-team"], "payments");
+        assert_eq!(call.headers["x-kept"], "as sent");
+        assert!(!call.headers.contains_key(header::COOKIE));
+    }
+    let activity = stand.egress.activity();
+    assert_eq!(activity["applied"]["SERVICE_KEY"], 2, "{activity}");
+    stand.egress.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_inside_a_value_and_the_claims_of_a_token_are_masked_alone() {
+    const ADDRESS: &str = "https://svc:pass-0123456789abcdef@grpc.example.test/db";
+    let part = |fields: serde_json::Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(fields.to_string())
+    };
+    let token: &'static str = Box::leak(
+        format!(
+            "{}.{}.{}",
+            part(serde_json::json!({"alg": "RS256", "kid": "k1"})),
+            part(
+                serde_json::json!({"iss": "https://ci.example.test", "jti": "jti-0123456789abcdef"})
+            ),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 32]),
+        )
+        .into_boxed_str(),
+    );
+    let more = More {
+        credentials: vec![("SERVICE_URL", ADDRESS), ("ID_TOKEN", token)],
+        masks: [
+            (
+                "SERVICE_URL".to_owned(),
+                Mask {
+                    extract: Some("://[^:/@]+:([^@]+)@".into()),
+                    ..Mask::default()
+                },
+            ),
+            (
+                "ID_TOKEN".to_owned(),
+                Mask {
+                    jwt: true,
+                    claims: vec!["jti".into()],
+                    ..Mask::default()
+                },
+            ),
+        ]
+        .into(),
+        ..More::default()
+    };
+    let stand = Stand::built(&[b"http/1.1"], &[], false, more).await;
+    // The address is shown with its password replaced and nothing else.
+    let address = variable(&stand.egress, "SERVICE_URL");
+    let (before, rest) = address.split_once("svc:").unwrap();
+    let (password, after) = rest.split_once('@').unwrap();
+    assert_eq!((before, after), ("https://", "grpc.example.test/db"));
+    assert!(password.starts_with("fake_value_"), "{address}");
+    // The token is shown as itself, less the one claim and the signature.
+    let shown = variable(&stand.egress, "ID_TOKEN");
+    let segments: Vec<&str> = shown.split('.').collect();
+    assert_eq!(segments[0], token.split('.').next().unwrap());
+    let claims: serde_json::Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(segments[1])
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(claims["iss"], "https://ci.example.test");
+    let jti = claims["jti"].as_str().unwrap();
+    assert!(jti.starts_with("fake_value_"), "{claims}");
+    assert_ne!(segments[2], token.split('.').nth(2).unwrap());
+
+    let (tls, _) = stand.tunnel(&[b"http/1.1"]).await;
+    let mut client = http1(tls).await;
+    let basic = format!("Basic {}", STANDARD.encode(format!("svc:{password}")));
+    let request = Request::get("/plain")
+        .header(header::HOST, HOST)
+        .header(header::AUTHORIZATION, basic)
+        .header("x-token", &shown)
+        .header("x-jti", jti)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = client.send_request(request).await.unwrap();
+    assert_eq!(response.status(), 200);
+    response.into_body().collect().await.unwrap();
+    {
+        let seen = stand.seen();
+        let call = seen.last().unwrap();
+        assert_eq!(
+            call.headers[header::AUTHORIZATION].to_str().unwrap(),
+            format!("Basic {}", STANDARD.encode("svc:pass-0123456789abcdef"))
+        );
+        assert_eq!(call.headers["x-token"], token);
+        assert_eq!(call.headers["x-jti"], "jti-0123456789abcdef");
+    }
+    // A host that says the token back gets it covered by the one the
+    // command holds.
+    let request = Request::get("/plain")
+        .header(header::HOST, HOST)
+        .header(header::AUTHORIZATION, format!("Bearer {shown}"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    client.ready().await.unwrap();
+    let response = client.send_request(request).await.unwrap();
+    assert_eq!(response.headers()["x-seen"], format!("Bearer {shown}"));
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body, format!("Bearer {shown}").as_bytes());
+    let activity = stand.egress.activity();
+    assert_eq!(activity["applied"]["SERVICE_URL"], 1, "{activity}");
+    assert_eq!(activity["applied"]["ID_TOKEN"], 2, "{activity}");
     stand.egress.stop();
 }

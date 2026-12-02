@@ -4,3 +4,6 @@ __pycache__/
 *.pyc
 /wicket
 /lab/.state/
+# The JVM agent is committed as built, so a build needs no JDK. A global
+# ignore of *.jar would leave it out: see scripts/build-jvm-agent.sh.
+!/crates/wicket-egress/jvm/proxy-agent.jar

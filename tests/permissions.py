@@ -23,14 +23,14 @@ import base64
 EXE, TOOLCHAIN = sys.argv[1:]
 
 
-def command(home, cwd, args, expect=0, *, preview=False):
+def command(home, cwd, args, expect=0, *, preview=False, pass_fds=()):
     env = dict(os.environ, WICKET_FIXTURE_ACCOUNT=str(home), WICKET_FIXTURE_ARGS=json.dumps(
         ["wicket", "--toolchain", TOOLCHAIN, *args]), FIXTURE_BEARER="opaque-fixture-value")
     env.pop("WICKET_FIXTURE_PREVIEW", None)
     if preview:
         env["WICKET_FIXTURE_PREVIEW"] = "1"
     p = subprocess.run([EXE, "--nocapture", "--exact", "app::permissions_end_to_end"], cwd=cwd, env=env,
-                       text=True, capture_output=True, timeout=50)
+                       text=True, capture_output=True, timeout=50, pass_fds=pass_fds)
     assert p.returncode == expect, (p.returncode, p.stdout, p.stderr)
     return p
 
@@ -231,7 +231,7 @@ const plaintext = host => new Promise(done => {
 // The sockets for programs that cannot sign in to a proxy: one for each
 // host:port the profile lists, named by it. Here the stream is TLS to the
 // host itself.
-const sockets = process.env.GIT_SSH_COMMAND.match(/nc -U (\S+)\/%h:%p'/)[1];
+const sockets = process.env.WICKET_TUNNEL_DIR;
 const tunnel = (host, port) => new Promise(done => {
   const raw = net.connect({ path: sockets + '/' + host + ':' + port });
   // A destination without a socket is no destination.
@@ -246,7 +246,7 @@ const tunnel = (host, port) => new Promise(done => {
   secure.on('error', () => {});
 });
 (async () => {
-  const out = { token, trust: [process.env.NODE_EXTRA_CA_CERTS, process.env.SSL_CERT_FILE] };
+  const out = { token, trust: [process.env.NODE_EXTRA_CA_CERTS, process.env.SSL_CERT_FILE], go: process.env.GODEBUG };
   out.get = await call('https://api.example.test/v1', { headers: { authorization: 'Bearer ' + token } });
   out.post = await call('https://api.example.test/v1/items', { method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -279,6 +279,7 @@ const tunnel = (host, port) => new Promise(done => {
   out.tunnelOther = await tunnel('other.example.net', 22);
   out.tunnelOpened = await tunnel('registry.example.test', 443);
   out.ssh = process.env.GIT_SSH_COMMAND;
+  out.tunnels = process.env.WICKET_TUNNEL_DIR;
   require('node:fs').writeFileSync('inspect.json', JSON.stringify(out));
 })();
 """
@@ -302,6 +303,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
     def reply(self):
         auth = self.headers.get("Authorization")
         self.server.calls.append({"method": self.command, "path": self.path,
+                                  "headers": {name.lower(): value for name, value in self.headers.items()},
                                   "host": self.headers.get("Host"), "auth": auth,
                                   "framing": self.headers.get("Transfer-Encoding") or "length",
                                   "accept": self.headers.get("Accept-Encoding"),
@@ -317,6 +319,8 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(answer)))
         if seen:
             self.send_header("X-Seen", seen)
+        if self.path == "/headers":
+            self.send_header("X-Internal", "build 42")
         self.end_headers()
         self.wfile.write(answer)
 
@@ -421,6 +425,9 @@ def egress(home, project, policies, key):
     assert fake.startswith("fake_value_"), got
     assert not any(secret in json.dumps(got) + inspected.stdout + inspected.stderr for secret in secrets), got
     assert all(path and Path(path).name in ("authority.pem", "bundle.pem") for path in got["trust"]), got
+    # A Go program reads that bundle only when told to. The trust service it
+    # would ask is closed in a run held to named hosts.
+    assert got["go"] == "x509sslcertoverrideplatform=1", got
     ok = {"status": 200, "body": "ok", "seen": None}
     assert got["get"] == got["post"] == got["readGet"] == got["elsewhere"] == ok, got
     # What the host sends back of the credential reaches the command as the
@@ -441,7 +448,10 @@ def egress(home, project, policies, key):
     # proxy opens, or one the profile does not list, has none.
     assert got["tunnel"] == "HTTP/1.1 200 OK", got
     assert got["tunnelOther"] == got["tunnelOpened"] == "closed", (got["tunnelOther"], got["tunnelOpened"])
-    assert "nc -U /private/tmp/wicket-egress-" in got["ssh"] and got["ssh"].endswith("/to/%h:%p'"), got
+    # SSH is carried through the proxy by a script of the run's own, which
+    # holds the login. The command line shows only where the script is.
+    assert re.search(r"-o ProxyCommand='/bin/bash /private/tmp/wicket-\w+/egress-ssh\.sh %h %p'$", got["ssh"]), got
+    assert got["tunnels"].startswith("/private/tmp/wicket-egress-") and got["tunnels"].endswith("/to"), got
     by_path = {}
     for call in calls:
         by_path.setdefault(call["path"], []).append(call)
@@ -467,6 +477,159 @@ def egress(home, project, policies, key):
     assert "POST registry.example.test:443 was refused (read-only)" in inspected.stderr, inspected.stderr
     for name in ["egress.json", "inspect.json"]:
         (project / name).unlink()
+
+
+def host_decisions(home, project, policies, key):
+    """Which hosts a run reaches besides the ones its profile lists: none of
+    those the account refuses, whoever the account has asked about, and
+    whatever lists arrive while the command runs. And what a profile does to
+    the requests of a host it opens: headers of its own, and credentials of
+    which only a part is secret."""
+    ca, cert, tlskey = (home / name for name in ["upstream-ca.pem", "upstream.pem", "upstream.key"])
+    real, password = "real-token-0123456789", "pass-0123456789abcdef"
+
+    def part(fields):
+        return base64.urlsafe_b64encode(json.dumps(fields).encode()).rstrip(b"=").decode()
+    token = ".".join([part({"alg": "RS256", "kid": "fixture"}),
+                      part({"iss": "https://login.example.test", "jti": "jti-0123456789abcdef"}),
+                      part({"signed": "by the fixture"})])
+    asker, asked = home / "ask.sh", home / "asked.log"
+    asker.write_text(f'echo "$WICKET_ASK_HOST:$WICKET_ASK_PORT" >> "{asked}"\n'
+                     'case "$WICKET_ASK_HOST" in open.example.test) exit 0 ;; esac\n'
+                     'echo "ask the platform team"\nexit 1\n')
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as server:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, tlskey)
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        server.calls = []
+        serve(server)
+        reached = f'ca_files = ["{ca}"]\n[resolve]\n' + "".join(
+            f'"{host}" = "127.0.0.1:{server.server_port}"\n'
+            for host in ["api.example.test", "open.example.test", "registry.example.test", "login.example.test"])
+        profile = policies / "doors.toml"
+        shaped = ('[credentials.FIXTURE_TOKEN]\nhosts = ["api.example.test"]\n'
+                  '[credentials.FIXTURE_URL]\nhosts = ["api.example.test"]\n'
+                  '[credentials.FIXTURE_JWT]\nhosts = ["api.example.test"]\n'
+                  "[masks.FIXTURE_URL]\nextract = '://[^:/@]+:([^@]+)@'\n"
+                  '[masks.FIXTURE_JWT]\njwt = true\nclaims = ["jti"]\n')
+        edited = ('[headers."api.example.test"]\nremove = ["Cookie"]\nstrip_response = ["X-Internal"]\n'
+                  '[headers."api.example.test".set]\nX-Key = "{FIXTURE_TOKEN}"\nX-Team = "payments"\n')
+        # Keys first, then the tables.
+        doors = (f'ask = ["/bin/sh", "{asker}"]\n' + reached +
+                 '[deny_domains]\n"registry.example.test" = "use the mirror\\nat mirror.example.test"\n')
+        listed = 'allow_domains = ["api.example.test", "registry.example.test"]\n'
+        # What the account's side of a profile may not say.
+        for wrong, said in [
+            ('ask = "always"\n' + reached, 'ask is "dialog", or a command'),
+            ('ask = ["relative/asker"]\n' + reached, 'ask is "dialog", or a command'),
+            ('deny_domains = ["*.test", "10.0.0.1"]\n' + reached, "invalid deny_domains entry"),
+            (reached + "[masks.FIXTURE_URL]\nextract = '(.+)'\n", "not one of the profile's credentials"),
+            (reached + shaped.replace("claims", "extract = '(.)'\nclaims"), "either an extract pattern or jwt"),
+            (reached + shaped.replace("'://[^:/@]+:([^@]+)@'", "'no group'"), "needs a group"),
+            (reached + shaped + edited.replace("X-Team", "Content-Length"), "the proxy's own to write"),
+            (reached + shaped + edited.replace("{FIXTURE_TOKEN}", "{FIXTURE_OTHER}"), "not one of the profile's"),
+            (reached + shaped + edited.replace("api.example.test", "open.example.test"), "must also be listed"),
+        ]:
+            profile.write_text(listed + wrong)
+            sign(key, profile)
+            refused = command(home, project, ["--policy", "doors", "--", "true"], 2)
+            assert said in refused.stderr, (wrong, refused.stderr)
+        profile.write_text(listed + doors + shaped + edited)
+        sign(key, profile)
+        os.environ.update(FIXTURE_TOKEN=real, FIXTURE_URL=f"https://svc:{password}@api.example.test",
+                          FIXTURE_JWT=token)
+        try:
+            script = ('fetch() { curl -sS --max-time 20 -o /dev/null -w "%{http_code}" "$@" 2>/dev/null; echo " $?"; }\n'
+                      'echo "refused $(fetch https://registry.example.test/)"\n'
+                      'echo "asked $(fetch https://open.example.test/a) $(fetch https://open.example.test/b)"\n'
+                      'echo "unasked $(fetch https://login.example.test/)"\n'
+                      'echo "url $FIXTURE_URL"\necho "jwt $FIXTURE_JWT"\n'
+                      'echo "maven $(grep -c "<port>${HTTPS_PROXY##*:}</port>" "$HOME/.m2/settings.xml")"\n'
+                      'curl -sS --max-time 20 -D - -o /dev/null -H "Cookie: a=b" -H "X-Key: mine" '
+                      '"$FIXTURE_URL/headers"\n'
+                      'curl -sS --max-time 20 -o /dev/null -H "Authorization: Bearer $FIXTURE_JWT" '
+                      '-H "X-Jti: $1" https://api.example.test/jwt\n')
+            # The command reads the claim's stand-in out of the token it holds.
+            decode = ('jti=$(printf "%s" "$FIXTURE_JWT" | cut -d. -f2 | tr "_-" "/+" | '
+                      '{ read -r p; while [ $((${#p} % 4)) -ne 0 ]; do p="$p="; done; printf "%s" "$p"; } | '
+                      'base64 -d | sed -e \'s/.*"jti":"\\([^"]*\\)".*/\\1/\')\n')
+            ran = command(home, project, ["--policy", "doors", "--", "sh", "-c",
+                                          decode + 'set -- "$jti"\n' + script])
+            for secret in (real, password, token, "jti-0123456789abcdef"):
+                assert secret not in ran.stdout + ran.stderr, (secret, ran.stdout, ran.stderr)
+            said = dict(line.split(" ", 1) for line in ran.stdout.splitlines() if " " in line and ":" not in
+                        line.split(" ", 1)[0])
+            # A refusal decides over the allow list, and gives its reason
+            # on one line.
+            assert said["refused"] == "000 56", ran.stdout
+            assert ("wicket: egress to registry.example.test:443 is denied: use the mirror at mirror.example.test"
+                    in ran.stderr), ran.stderr
+            # In no list: asked about once, and the answer is kept.
+            assert said["asked"] == "200 0 200 0", ran.stdout
+            assert "wicket: egress to open.example.test:443 was allowed when asked" in ran.stderr, ran.stderr
+            assert said["unasked"] == "000 56", ran.stdout
+            assert ("wicket: egress to login.example.test:443 was refused when asked: ask the platform team"
+                    in ran.stderr), ran.stderr
+            assert asked.read_text() == "open.example.test:443\nlogin.example.test:443\n", asked.read_text()
+            # Maven's settings in the run's home name the run's proxy.
+            assert said["maven"] == "1", ran.stdout
+            # The address is shown with a stand-in for its password alone.
+            user, _, rest = said["url"].removeprefix("https://").partition(":")
+            stand_in, _, host = rest.partition("@")
+            assert (user, host) == ("svc", "api.example.test") and stand_in.startswith("fake_value_"), said["url"]
+            # The token is shown as itself without the secret claim and the
+            # signature.
+            header, claims, signature = said["jwt"].split(".")
+            claims = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))
+            assert header == token.split(".")[0] and signature != token.split(".")[2], said["jwt"]
+            assert claims["iss"] == "https://login.example.test" and claims["jti"].startswith("fake_value_"), claims
+            by_path = {call["path"]: call for call in server.calls}
+            # The host got the real values, each where its stand-in was, and
+            # the headers the profile writes in place of the command's.
+            sent = by_path["/headers"]["headers"]
+            assert sent["authorization"] == "Basic " + base64.b64encode(f"svc:{password}".encode()).decode(), sent
+            assert (sent["x-key"], sent["x-team"]) == (real, "payments") and "cookie" not in sent, sent
+            assert by_path["/jwt"]["auth"] == f"Bearer {token}", by_path["/jwt"]
+            assert by_path["/jwt"]["headers"]["x-jti"] == "jti-0123456789abcdef", by_path["/jwt"]["headers"]
+            # The answer came back without the header the profile strips.
+            answer = ran.stdout.lower()
+            assert "content-type: text/plain" in answer and "x-internal" not in answer, ran.stdout
+
+            # New lists arrive on a descriptor while the command runs. The
+            # first line was written before the run began, and waited.
+            profile.write_text('allow_domains = ["api.example.test"]\n' + reached)
+            sign(key, profile)
+            read, write = os.pipe()
+            os.write(write, b"not a list\n" + json.dumps({"allow_domains": ["*"]}).encode() + b"\n" + json.dumps(
+                {"allow_domains": ["open.example.test"],
+                 "deny_domains": {"api.example.test": "closed for the night"}}).encode() + b"\n")
+            os.close(write)
+            fetch = (f'[ -e /dev/fd/{read} ] && echo "the command holds the channel"\n'
+                     'sleep 1\nfor host in open api; do curl -sS --max-time 20 -o /dev/null -w "$host %{http_code}\\n" '
+                     'https://$host.example.test/live 2>/dev/null; done\ntrue\n')
+            live = command(home, project, ["--policy", "doors", "--control-fd", str(read), "--", "sh", "-c", fetch],
+                           pass_fds=(read,))
+            os.close(read)
+            assert [line for line in live.stdout.splitlines() if " " in line][-2:] == ["open 200", "api 000"], \
+                live.stdout
+            assert "holds the channel" not in live.stdout
+            assert live.stderr.count("wicket: control: a line was not applied") == 2, live.stderr
+            assert "wicket: control: new lists (allow_domains: 1, deny_domains: 1)" in live.stderr, live.stderr
+            assert "wicket: egress to api.example.test:443 is denied: closed for the night" in live.stderr, live.stderr
+            # The preview names the channel, and a run that is held to a
+            # signed profile takes no lists from outside it.
+            preview = preview_policy(home, project, ["--policy", "doors", "--control-fd", "9", "--", "true"])
+            assert preview["resolved"]["controlled"] is True, preview["resolved"]
+            both = command(home, project, ["--policy", "doors", "--require-signed-policy", "--control-fd", "9",
+                                           "--", "true"], 2)
+            assert "cannot be used with" in both.stderr, both.stderr
+        finally:
+            for name in ("FIXTURE_TOKEN", "FIXTURE_URL", "FIXTURE_JWT"):
+                del os.environ[name]
+        profile.unlink()
+        Path(str(profile) + ".sig").unlink()
+        asker.unlink()
+        asked.unlink()
 
 
 def account_settings(home, project, policies, opts, server, ca):
@@ -719,6 +882,111 @@ def typed_services(home, project, policies, key):
         os.environ.pop("FIXTURE_CACHE_PASSWORD", None)
 
 
+def node_children(home, project, policies, key):
+    """A granted listener follows the Node processes that might serve on it:
+    a framework's command line that forks its server, a watcher, a script
+    that starts another."""
+    profile = policies / "served.toml"
+    profile.write_text("listen_ephemeral=true\nconnect_ephemeral=true\n")
+    sign(key, profile)
+    (project / "granted.cjs").write_text("""
+const http = require('node:http');
+const [, , host, how] = process.argv;
+const server = http.createServer((request, response) => response.end('served'));
+server.on('error', error => { console.log('failed', error.code); process.exit(3); });
+server.listen(0, host === 'unset' ? undefined : host, function () {
+  const { address, port } = this.address();
+  // Whatever address was asked for, the listener is the launcher's: loopback.
+  if (address !== '127.0.0.1' || String(port) !== process.env.WICKET_EPHEMERAL_PORT) process.exit(4);
+  http.get({ host: '127.0.0.1', port }, reply => {
+    reply.resume();
+    reply.on('end', () => { console.log('served by ' + how); this.close(() => process.exit(0)); });
+  });
+});
+""")
+    (project / "starter.cjs").write_text("""
+const cp = require('node:child_process');
+const how = process.argv[2], run = [process.execPath, ['granted.cjs', '127.0.0.1', how]];
+const done = code => process.exit(code ?? 1);
+if (how === 'spawn') cp.spawn(...run, { stdio: 'inherit' }).on('exit', done);
+// A fork's fourth descriptor is its channel to the parent.
+else if (how === 'fork') cp.fork('granted.cjs', ['127.0.0.1', how]).on('exit', done);
+else if (how === 'slots') cp.spawn(...run, { stdio: ['ignore', 'inherit', 'inherit', 'pipe', 'ipc'] }).on('exit', done);
+else if (how === 'spawnSync') done(cp.spawnSync(...run, { stdio: 'inherit' }).status);
+else if (how === 'execFileSync') process.stdout.write(cp.execFileSync(...run));
+else if (how === 'execSync') process.stdout.write(cp.execSync(`"${process.execPath}" granted.cjs 127.0.0.1 ${how}`));
+else if (how === 'cluster') {
+  const cluster = require('node:cluster');
+  cluster.setupPrimary({ exec: 'granted.cjs', args: ['127.0.0.1', how] });
+  cluster.fork().on('exit', done);
+} else if (how === 'grandchild') cp.spawn(process.execPath, ['starter.cjs', 'fork'], { stdio: 'inherit' }).on('exit', done);
+""")
+    (project / "starter.mjs").write_text("""
+import { spawnSync } from 'node:child_process';
+process.exit(spawnSync(process.execPath, ['granted.cjs', '127.0.0.1', 'module'], { stdio: 'inherit' }).status);
+""")
+    opts = ["--policy", "served", "--", "node"]
+    for how in ("spawn", "fork", "slots", "spawnSync", "execFileSync", "execSync", "cluster"):
+        served = command(home, project, [*opts, "starter.cjs", how])
+        assert f"served by {how}" in served.stdout, (how, served.stdout, served.stderr)
+    assert "served by fork" in command(home, project, [*opts, "starter.cjs", "grandchild"]).stdout
+    assert "served by module" in command(home, project, [*opts, "starter.mjs"]).stdout
+    # A server that asks for every interface, or names none, gets loopback.
+    for host in ("0.0.0.0", "::", "localhost", "unset"):
+        assert "served by itself" in command(home, project, [*opts, "granted.cjs", host, "itself"]).stdout, host
+    # A launcher of another kind may close the socket on the way. The server
+    # is then refused by the kernel, and told why.
+    lost = command(home, project, ["--policy", "served", "--", "sh", "-c", "exec 3<&-; node granted.cjs 127.0.0.1 nobody"], 3)
+    assert "failed EPERM" in lost.stdout and "did not reach this process" in lost.stderr, (lost.stdout, lost.stderr)
+    # Development servers list the machine's interfaces to print where they
+    # can be reached. The sandbox does not show that list, and they still start.
+    listed = command(home, project, [*opts, "-e", "console.log(JSON.stringify(Object.keys(require('node:os').networkInterfaces())))"])
+    assert json.loads(listed.stdout.splitlines()[-1]) == ["lo0"], listed.stdout
+
+
+def local_ports_switch(home, project, policies, key):
+    """The plain switch: a command may listen on any local port and reach
+    any port of this machine's loopback. One setting, where listen_local and
+    connect_local name single ports."""
+    (project / "open.cjs").write_text("""
+const net = require('node:net');
+// No address given: every interface, as many servers ask by default.
+const server = net.createServer(socket => socket.end('served'));
+server.on('error', error => { console.log('failed', error.code); process.exit(3); });
+server.listen(0, function () {
+  const client = net.connect(this.address().port, '127.0.0.1');
+  client.on('data', data => { console.log(String(data), 'on', this.address().address); this.close(); });
+  client.on('error', error => { console.log('unreachable', error.code); process.exit(4); });
+});
+""")
+    # Without it nothing in the sandbox binds a port.
+    assert "failed EPERM" in command(home, project, ["--offline", "--", "node", "open.cjs"], 3).stdout
+    served = command(home, project, ["--offline", "--allow-local-binding", "--", "node", "open.cjs"])
+    assert "served on ::" in served.stdout, served.stdout
+    # A profile can carry it.
+    profile = policies / "open.toml"
+    profile.write_text("local_binding = true\n")
+    sign(key, profile)
+    assert "served on" in command(home, project, ["--policy", "open", "--", "node", "open.cjs"]).stdout
+    # A project may ask for it, and only a profile that has it grants it.
+    request = project / ".wicket.toml"
+    request.write_text('[requests."node open.cjs"]\nlocal_binding = true\n')
+    asked = preview_policy(home, project, ["--policy", "open", "--require-signed-policy", "--", "node", "open.cjs"])
+    assert asked["resolved"]["project_request"]["approval"] == "profile open", asked["resolved"]["project_request"]
+    refused = preview_policy(home, project, ["--policy", "served", "--require-signed-policy", "--", "node", "open.cjs"])
+    pending = refused["resolved"]["project_request"]
+    assert pending["approval"] is None and any(missing.startswith("local_binding ") for missing in pending["missing"]), pending
+    request.unlink()
+    # The account can turn it on for every run.
+    settings = policies.parent / "config.toml"
+    original = settings.read_text()
+    settings.write_text(original + "\n[sandbox]\nallow_local_binding = true\n")
+    try:
+        assert "served on" in command(home, project, ["--offline", "--", "node", "open.cjs"]).stdout
+    finally:
+        settings.write_text(original)
+
+
 def ephemeral(home, project, policies, key):
     profile = policies / "pair.toml"
     profile.write_text("listen_ephemeral=true\nconnect_ephemeral=true\nconnect_local=[5432]\n")
@@ -916,8 +1184,11 @@ with tempfile.TemporaryDirectory(dir="/private/tmp",prefix="wicket-perms-") as t
     gradle(home,project,policies,key)
     private_ipc(home,project,policies,key)
     egress(home,project,policies,key)
+    host_decisions(home,project,policies,key)
     network(home,project,policies,key,audit)
     typed_services(home,project,policies,key)
     project_requests(home,project,policies,key)
     ephemeral(home,project,policies,key)
+    node_children(home,project,policies,key)
+    local_ports_switch(home,project,policies,key)
     registry(home,project,policies,key,audit)

@@ -43,9 +43,21 @@ struct Cli {
     /// Let the command allocate pseudo-terminals of its own (expect, script, tmux)
     #[arg(long)]
     allow_pty: bool,
+    /// Let the command listen on any local port and connect to this machine's own ports
+    #[arg(long)]
+    allow_local_binding: bool,
+    /// Let the command send Apple Events and open files and applications, which then run outside the sandbox
+    #[arg(long)]
+    allow_apple_events: bool,
+    /// Let the command verify certificates through the system's trust service where it reaches named hosts only
+    #[arg(long)]
+    allow_trust_service: bool,
     /// After the run, list the operations the sandbox denied
     #[arg(long)]
     report_denials: bool,
+    /// Print each operation the sandbox denies as it happens
+    #[arg(long)]
+    live_denials: bool,
     /// Pass a variable from this environment, or set NAME=VALUE, for the command (repeatable)
     #[arg(long, value_name = "NAME[=VALUE]")]
     env: Vec<OsString>,
@@ -67,8 +79,14 @@ struct Cli {
     /// Use the account's named permission profile
     #[arg(long, value_name="NAME", conflicts_with_all=["network","npm_registry_only","pnpm_cache","yarn_cache"])]
     policy: Option<String>,
+    /// Ask in a dialog before the command reaches a host that no list names
+    #[arg(long, conflicts_with_all = ["network", "npm_registry_only", "offline", "strict_npm", "pnpm_cache", "yarn_cache", "install"])]
+    ask: bool,
+    /// Read new allow_domains and deny_domains for the run from this descriptor, one JSON object per line
+    #[arg(long, value_name = "FD", conflicts_with_all = ["network", "npm_registry_only", "offline", "strict_npm", "pnpm_cache", "yarn_cache", "install"])]
+    control_fd: Option<i32>,
     /// Fail unless the selected profile has a verified signer
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["ask", "control_fd"])]
     require_signed_policy: bool,
     /// Write launch and completion records to a private directory outside the project
     #[arg(long, value_name = "DIR")]
@@ -241,7 +259,7 @@ fn approve(home: &Path, cwd: &Path, args: &[OsString]) -> Result<()> {
         "a signed account profile must authorize this request"
     );
     let workspace = config::Workspace::new(&personal, cwd, None)?;
-    let plan = config::resolve_named(home, &personal, workspace, &args[2..], None, None)?;
+    let plan = config::resolve_named(home, &personal, workspace, &args[2..], None, None, false)?;
     ensure!(
         plan.permits_receipts(),
         "a trusted command rule controls network access; review the account configuration"
@@ -430,6 +448,7 @@ fn launch_inner(mut cli: Cli, home: &Path, explain: bool) -> Result<u8> {
             &cli.command,
             requested,
             cli.policy.as_deref(),
+            cli.ask || cli.control_fd.is_some(),
         )
     };
     let result = plan.and_then(|mut plan| {
@@ -488,7 +507,16 @@ fn execute(
     let forwarded = forwarded_env(cli, &plan)?;
     plan.limits.git_write |= cli.git_write;
     plan.limits.allow_pty |= cli.allow_pty;
-    let report_denials = (cli.report_denials || plan.report_denials) && !explain;
+    plan.limits.allow_local_binding |= cli.allow_local_binding;
+    plan.limits.allow_apple_events |= cli.allow_apple_events;
+    plan.limits.allow_trust_service |= cli.allow_trust_service;
+    let live_denials = (cli.live_denials || plan.live_denials) && !explain;
+    let report_denials = ((cli.report_denials || plan.report_denials) && !explain) || live_denials;
+    // The dialog, unless the account or the profile says whom to ask.
+    if cli.ask && plan.machine.ask.is_none() {
+        plan.machine.ask = Some(crate::permissions::Ask::Dialog);
+    }
+    let about = crate::ask::About::new(&cli.command[0], &plan.root);
     let account_toolchains = plan.toolchains.clone();
     for (source, input) in cli
         .toolchain
@@ -634,7 +662,7 @@ fn execute(
             (true, false) => "offline",
             (true, true) => corp.map_or("https://registry.npmjs.org", |r| r.base_url.as_str()),
         };
-        let resolved = serde_json::json!({
+        let mut resolved = serde_json::json!({
             "project": crate::audit::path(project),
             "cwd": crate::audit::path(&plan.cwd),
             "program": crate::audit::path(program),
@@ -664,6 +692,35 @@ fn execute(
             "connect_local": &cli.connect_local,
             "binary_sha256": binary_hash,
         });
+        // Named only when granted, so a policy without it keeps its digest.
+        if plan.limits.allow_local_binding {
+            resolved["allow_local_binding"] = true.into();
+        }
+        if plan.limits.allow_apple_events {
+            resolved["allow_apple_events"] = true.into();
+        }
+        if plan.limits.allow_trust_service {
+            resolved["allow_trust_service"] = true.into();
+        }
+        if cli.control_fd.is_some() {
+            resolved["controlled"] = true.into();
+        }
+        for (key, globs) in [
+            ("deny_read_patterns", &plan.limits.deny_read_globs),
+            ("deny_write_patterns", &plan.limits.deny_write_globs),
+        ] {
+            if !globs.is_empty() {
+                resolved[key] = globs
+                    .iter()
+                    .map(|glob| {
+                        serde_json::json!({
+                            "under": crate::audit::path(&glob.base),
+                            "pattern": glob.pattern,
+                        })
+                    })
+                    .collect();
+            }
+        }
         let digest = crate::audit::sha256(&serde_json::to_vec(&resolved)?);
         let record = serde_json::json!({"policy_sha256": digest, "resolved": resolved});
         if let Some(audit) = audit {
@@ -800,11 +857,51 @@ fn execute(
             "extra read: {:?}\ndeny read/write: {:?}\ndeny write: {:?}",
             reads, plan.limits.deny_read, plan.limits.deny_write
         );
+        for (label, globs) in [
+            ("deny read/write by pattern", &plan.limits.deny_read_globs),
+            ("deny write by pattern", &plan.limits.deny_write_globs),
+        ] {
+            for glob in globs {
+                println!("{label}: {} under {:?}", glob.pattern, glob.base);
+            }
+        }
+        if runtime_network == Access::Profile {
+            for (entry, why) in &plan.machine.deny_domains {
+                match why.is_empty() {
+                    true => println!("refused host: {entry}"),
+                    false => println!("refused host: {entry} ({why})"),
+                }
+            }
+            match &plan.machine.ask {
+                Some(crate::permissions::Ask::Dialog) => {
+                    println!("a host that no list names: asked about in a dialog")
+                }
+                Some(crate::permissions::Ask::Program(command)) => {
+                    println!("a host that no list names: {:?} is asked", command[0])
+                }
+                None => {}
+            }
+            if cli.control_fd.is_some() {
+                println!("lists of hosts: replaced by lines on the control descriptor");
+            }
+        }
+        if plan.limits.allow_apple_events {
+            println!(
+                "Apple Events and opening applications: allowed; what is opened runs outside the sandbox"
+            );
+        }
+        if plan.limits.allow_trust_service {
+            println!(
+                "system trust service: open; it makes requests of its own for a certificate it is shown"
+            );
+        }
         println!(
             "built-in: OS runtime + private scratch; dotenv denied; .git and .wicket.toml write denied"
         );
         return Ok(0);
     }
+    // Taken before anything is started, so nothing inherits it.
+    let control = cli.control_fd.map(crate::control::open).transpose()?;
     let report = cli
         .trial_json
         .as_ref()
@@ -907,9 +1004,36 @@ fn execute(
     let brokers = runtime_profile
         .map(|p| {
             let base = crate::brokers::Base::of(&plan)?;
-            crate::brokers::Brokers::start(&p.profile, base, scratch.path())
+            let doors = crate::brokers::Doors {
+                deny: plan.machine.deny_domains.clone(),
+                ask: plan
+                    .machine
+                    .ask
+                    .as_ref()
+                    .map(|how| crate::ask::asker(how, about.clone())),
+                controlled: control.is_some(),
+            };
+            crate::brokers::Brokers::start(&p.profile, base, doors, scratch.path())
         })
         .transpose()?;
+    if let Some(channel) = control {
+        match brokers.as_ref().and_then(|b| Some((b.egress.as_ref()?, b))) {
+            Some((egress, brokers)) => {
+                let (lists, notes) = (egress.controller(), brokers.notes.clone());
+                crate::control::watch(
+                    channel,
+                    move |update| {
+                        lists.update(update.allow_domains.as_ref(), update.deny_domains.as_ref())
+                    },
+                    move |line| notes.add(line),
+                );
+            }
+            // An install that runs offline, or a rule of the directory.
+            None => eprintln!(
+                "wicket: --control-fd is not read: this run has no network for lists to open"
+            ),
+        }
+    }
     let service_sockets = brokers
         .as_ref()
         .map(|b| b.service_sockets())
@@ -968,7 +1092,7 @@ fn execute(
         .filter(|p| p.profile.grants.gradle_test_workers)
         .map(|_| gradle::agent_argument(scratch.path()));
     let monitor = if report_denials {
-        match crate::denials::Monitor::start() {
+        match crate::denials::Monitor::start(live_denials) {
             Ok(monitor) => Some(monitor),
             Err(error) => {
                 eprintln!("wicket: denial report unavailable: {error:#}");
@@ -1017,6 +1141,9 @@ fn execute(
     }
     let mut environment = vec![
         binding("HOME", private_home.as_os_str()),
+        // Foundation takes the home directory from the account's record and
+        // not from HOME, unless this variable names another.
+        binding("CFFIXED_USER_HOME", private_home.as_os_str()),
         binding("TMPDIR", private_tmp.join("").as_os_str()),
         binding("PATH", &path_env),
         "LANG=en_US.UTF-8".into(),
@@ -1087,6 +1214,13 @@ fn execute(
     if let Some(brokers) = &brokers {
         environment.extend(brokers.environment());
     }
+    // Maven takes its proxy from its own settings and from nowhere else.
+    // The private home has none, so it gets one that names the run's proxy.
+    if let Some(egress) = brokers.as_ref().and_then(|b| b.egress.as_ref()) {
+        let maven = private_home.join(".m2");
+        fs::create_dir(&maven)?;
+        fs::write(maven.join("settings.xml"), egress.maven_settings())?;
+    }
     for (name, path) in &service_sockets {
         environment.push(binding(
             &format!("WICKET_SERVICE_{}", name.to_ascii_uppercase()),
@@ -1124,10 +1258,24 @@ fn execute(
     for (name, fixed) in &forwarded {
         // The launcher's own settings win over a forwarded variable.
         let prefix = format!("{name}=");
-        if environment
-            .iter()
-            .any(|entry| entry.as_encoded_bytes().starts_with(prefix.as_bytes()))
-        {
+        let own = environment
+            .iter_mut()
+            .find(|entry| entry.as_encoded_bytes().starts_with(prefix.as_bytes()));
+        if let Some(own) = own {
+            // GODEBUG is a list. The account's settings follow the
+            // launcher's, and the later of two settings is the one Go takes.
+            // JAVA_TOOL_OPTIONS is one too, with spaces between.
+            let between = match name.as_str() {
+                "GODEBUG" => Some(","),
+                "JAVA_TOOL_OPTIONS" => Some(" "),
+                _ => None,
+            };
+            if let Some(between) = between {
+                if let Some(value) = fixed.clone().or_else(|| env::var_os(name)) {
+                    own.push(between);
+                    own.push(value);
+                }
+            }
             continue;
         }
         if held.contains(name) {
@@ -1161,7 +1309,7 @@ fn execute(
     }
     if let Some(monitor) = monitor {
         let denials = monitor.finish();
-        crate::denials::print(&denials);
+        crate::denials::print(&denials, live_denials);
         if let Some(a) = audit {
             a.event("denials", serde_json::json!(denials))?;
         }
