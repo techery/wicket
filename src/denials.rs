@@ -17,12 +17,82 @@ pub type Seen = Arc<Mutex<Vec<(String, usize)>>>;
 
 struct State {
     lines: Vec<String>,
-    last_denial: Option<Instant>,
+    done: bool,
     eof: bool,
+}
+
+enum Paired {
+    Filtering,
+    Ready,
+    Done,
+    Denial(String),
+    None,
+}
+
+struct Pairer {
+    tag: String,
+    ready_tag: String,
+    done_tag: String,
+    pending: Option<String>,
+}
+
+impl Pairer {
+    fn new(tag: String, ready_tag: String, done_tag: String) -> Self {
+        Self {
+            tag,
+            ready_tag,
+            done_tag,
+            pending: None,
+        }
+    }
+
+    // `log stream --style compact` emits the Sandbox event and its custom
+    // `(with message "...")` tag on consecutive lines.
+    fn feed(&mut self, line: &str) -> Paired {
+        if line.starts_with("Filtering the log data") {
+            return Paired::Filtering;
+        }
+        let trimmed = line.trim_end();
+        if trimmed == self.ready_tag || trimmed.ends_with(&self.ready_tag) {
+            self.pending = None;
+            return Paired::Ready;
+        }
+        if trimmed == self.done_tag || trimmed.ends_with(&self.done_tag) {
+            self.pending = None;
+            return Paired::Done;
+        }
+        if trimmed == self.tag || trimmed.ends_with(&self.tag) {
+            let event = if trimmed.contains("Sandbox: ") {
+                self.pending = None;
+                trimmed
+                    .strip_suffix(&self.tag)
+                    .map(|prefix| prefix.trim_end().to_owned())
+            } else {
+                self.pending.take()
+            };
+            return event.map_or(Paired::None, Paired::Denial);
+        }
+        if trimmed.contains("Sandbox: ") {
+            self.pending = Some(trimmed.to_owned());
+        }
+        Paired::None
+    }
+}
+
+fn probe(tag: &str) {
+    let profile = format!("(version 1)(deny default (with message \"{tag}\"))");
+    let _ = Command::new("/usr/bin/sandbox-exec")
+        .env_clear()
+        .args(["-p", &profile, "/usr/bin/true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 pub struct Monitor {
     pub tag: String,
+    done_tag: String,
     stream: Child,
     state: Arc<(Mutex<State>, Condvar)>,
     reader: Option<thread::JoinHandle<()>>,
@@ -37,13 +107,15 @@ impl Monitor {
             .ok()
             .context("random denial marker")?;
         let tag = format!("WICKET_{}_DENY", crate::hex::encode(seed));
+        let ready_tag = format!("{tag}_READY");
+        let done_tag = format!("{tag}_DONE");
         // Only the kernel (process 0) reports Seatbelt decisions. A sandboxed
         // program cannot forge an entry by logging the marker itself.
         let mut stream = Command::new("/usr/bin/log")
             .env_clear()
             .args(["stream", "--style", "compact", "--predicate"])
             .arg(format!(
-                "processID == 0 AND sender == \"Sandbox\" AND eventMessage ENDSWITH \"{tag}\""
+                "processID == 0 AND sender == \"Sandbox\" AND (eventMessage ENDSWITH \"{tag}\" OR eventMessage ENDSWITH \"{ready_tag}\" OR eventMessage ENDSWITH \"{done_tag}\")"
             ))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -54,35 +126,48 @@ impl Monitor {
         let state = Arc::new((
             Mutex::new(State {
                 lines: Vec::new(),
-                last_denial: None,
+                done: false,
                 eof: false,
             }),
             Condvar::new(),
         ));
-        let (ready, started) = mpsc::channel();
+        let (filtering_tx, filtering_rx) = mpsc::channel();
+        let (live_tx, live_rx) = mpsc::channel();
         let sink = state.clone();
+        let mut pairer = Pairer::new(tag.clone(), ready_tag.clone(), done_tag.clone());
         let reader = thread::spawn(move || {
             let mut shown = std::collections::BTreeSet::new();
             let (lock, cvar) = &*sink;
             for line in BufReader::new(output).lines().map_while(Result::ok) {
-                // The stream prints this header once it is subscribed.
-                if line.starts_with("Filtering the log data") {
-                    let _ = ready.send(());
-                    continue;
-                }
-                let denial = parse(&line).filter(|(_, detail)| !noise(detail));
-                if live && let Some((program, detail)) = &denial {
-                    let entry = format!("{detail} ({program})");
-                    if shown.insert(entry.clone()) {
-                        eprintln!("wicket: denied {entry}");
+                match pairer.feed(&line) {
+                    Paired::Filtering => {
+                        let _ = filtering_tx.send(());
                     }
-                }
-                if let Ok(mut guard) = lock.lock() {
-                    guard.lines.push(line);
-                    if denial.is_some() {
-                        guard.last_denial = Some(Instant::now());
+                    Paired::Ready => {
+                        let _ = live_tx.send(());
                     }
-                    cvar.notify_all();
+                    Paired::Done => {
+                        if let Ok(mut guard) = lock.lock() {
+                            guard.done = true;
+                            cvar.notify_all();
+                        }
+                    }
+                    Paired::Denial(event) => {
+                        if live
+                            && let Some((program, detail)) =
+                                parse(&event).filter(|(_, detail)| !noise(detail))
+                        {
+                            let entry = format!("{detail} ({program})");
+                            if shown.insert(entry.clone()) {
+                                eprintln!("wicket: denied {entry}");
+                            }
+                        }
+                        if let Ok(mut guard) = lock.lock() {
+                            guard.lines.push(event);
+                            cvar.notify_all();
+                        }
+                    }
+                    Paired::None => {}
                 }
             }
             if let Ok(mut guard) = lock.lock() {
@@ -90,11 +175,21 @@ impl Monitor {
                 cvar.notify_all();
             }
         });
-        // Denials before the subscription would be lost; a slow start only
-        // delays the command.
-        let _ = started.recv_timeout(Duration::from_secs(5));
+        // `log stream` prints its header before diagnosticd attaches the kernel
+        // stream, so wait until a synthetic probe actually round-trips.
+        if filtering_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                probe(&ready_tag);
+                match live_rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        }
         Ok(Self {
             tag,
+            done_tag,
             stream,
             state,
             reader: Some(reader),
@@ -116,35 +211,37 @@ impl Monitor {
 
     /// Distinct denials with how often each occurred, in first-seen order.
     pub fn finish(mut self) -> Vec<(String, usize)> {
-        // Unified log delivery trails the event under load; stop shortly after
-        // a denial arrives, or after a bounded wait when none does.
-        const MAX_DRAIN: Duration = Duration::from_millis(2500);
-        const QUIET_AFTER_DENIAL: Duration = Duration::from_millis(400);
+        // Emit a synthetic fence denial and wait until it arrives so buffered
+        // denials from the command are flushed before killing `log stream`.
+        const MAX_DRAIN: Duration = Duration::from_secs(5);
+        const PROBE_INTERVAL: Duration = Duration::from_millis(500);
+        const TAIL: Duration = Duration::from_millis(50);
 
-        let exited = Instant::now();
-        let deadline = exited + MAX_DRAIN;
+        let deadline = Instant::now() + MAX_DRAIN;
         let state = self.state.clone();
         let (lock, cvar) = &*state;
-        if let Ok(mut guard) = lock.lock() {
-            loop {
-                if guard.eof {
-                    break;
-                }
-                let target = match guard.last_denial {
-                    Some(seen) => deadline.min(exited.max(seen) + QUIET_AFTER_DENIAL),
-                    None => deadline,
-                };
-                let Some(wait) = target.checked_duration_since(Instant::now()) else {
-                    break;
-                };
-                if wait.is_zero() {
-                    break;
-                }
-                guard = match cvar.wait_timeout(guard, wait) {
-                    Ok((guard, _)) => guard,
-                    Err(poisoned) => poisoned.into_inner().0,
-                };
+        loop {
+            if let Ok(guard) = lock.lock()
+                && (guard.done || guard.eof)
+            {
+                break;
             }
+            if Instant::now() >= deadline {
+                break;
+            }
+            probe(&self.done_tag);
+            let wait = PROBE_INTERVAL.min(deadline.saturating_duration_since(Instant::now()));
+            if let Ok(guard) = lock.lock() {
+                if guard.done || guard.eof || wait.is_zero() {
+                    break;
+                }
+                let _ = cvar.wait_timeout(guard, wait);
+            } else {
+                break;
+            }
+        }
+        if lock.lock().is_ok_and(|guard| guard.done) {
+            thread::sleep(TAIL);
         }
         self.shutdown();
         let lines = lock
@@ -270,6 +367,43 @@ mod tests {
                 ("file-read-data /private/etc/passwd (cat)".to_owned(), 2),
                 ("file-write-create /p/my dir/.vscode (mkdir)".to_owned(), 1),
             ]
+        );
+    }
+
+    #[test]
+    fn pairer_discards_probe_events_and_collects_tagged_denials() {
+        let mut pairer = Pairer::new(
+            "WICKET_00_DENY".into(),
+            "WICKET_00_DENY_READY".into(),
+            "WICKET_00_DENY_DONE".into(),
+        );
+        let stream = [
+            "Filtering the log data using \"...\"",
+            "Timestamp               Ty Process[PID:TID]",
+            "2026-12-15 18:58:58.387 E  kernel[0:1] (Sandbox) Sandbox: sandbox-exec(10) deny(1) process-exec* /usr/bin/true",
+            "WICKET_00_DENY_READY",
+            "2026-12-15 18:58:58.400 E  kernel[0:1] (Sandbox) Sandbox: cat(11) deny(1) file-read-data /private/etc/passwd",
+            "WICKET_00_DENY",
+            "2026-12-15 18:58:58.410 E  kernel[0:1] (Sandbox) Sandbox: sandbox-exec(12) deny(1) process-exec* /usr/bin/true",
+            "WICKET_00_DENY_DONE",
+        ];
+        let mut saw_filtering = false;
+        let mut saw_ready = false;
+        let mut saw_done = false;
+        let mut collected = Vec::new();
+        for line in stream {
+            match pairer.feed(line) {
+                Paired::Filtering => saw_filtering = true,
+                Paired::Ready => saw_ready = true,
+                Paired::Done => saw_done = true,
+                Paired::Denial(event) => collected.push(event),
+                Paired::None => {}
+            }
+        }
+        assert!(saw_filtering && saw_ready && saw_done);
+        assert_eq!(
+            summarize(&collected),
+            [("file-read-data /private/etc/passwd (cat)".to_owned(), 1)]
         );
     }
 }
