@@ -135,7 +135,7 @@ pub fn general(home: &Path) -> Result<u8> {
     }
     match crate::denials::Monitor::start(false) {
         Ok(monitor) => {
-            drop(monitor.finish());
+            monitor.stop();
             check(true, "denial reports", "the unified log can be read");
         }
         Err(error) => check(false, "denial reports", &format!("{error:#}")),

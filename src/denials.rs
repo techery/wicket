@@ -7,18 +7,24 @@ use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Condvar, Mutex, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Denials with how often each occurred, where a run hands them over.
 pub type Seen = Arc<Mutex<Vec<(String, usize)>>>;
 
+struct State {
+    lines: Vec<String>,
+    last_denial: Option<Instant>,
+    eof: bool,
+}
+
 pub struct Monitor {
     pub tag: String,
     stream: Child,
-    lines: Arc<Mutex<Vec<String>>>,
+    state: Arc<(Mutex<State>, Condvar)>,
     reader: Option<thread::JoinHandle<()>>,
 }
 
@@ -45,28 +51,43 @@ impl Monitor {
             .spawn()
             .context("start /usr/bin/log stream")?;
         let output = stream.stdout.take().context("log stream output")?;
-        let lines = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new((
+            Mutex::new(State {
+                lines: Vec::new(),
+                last_denial: None,
+                eof: false,
+            }),
+            Condvar::new(),
+        ));
         let (ready, started) = mpsc::channel();
-        let sink = lines.clone();
+        let sink = state.clone();
         let reader = thread::spawn(move || {
             let mut shown = std::collections::BTreeSet::new();
+            let (lock, cvar) = &*sink;
             for line in BufReader::new(output).lines().map_while(Result::ok) {
                 // The stream prints this header once it is subscribed.
                 if line.starts_with("Filtering the log data") {
                     let _ = ready.send(());
                     continue;
                 }
-                if live {
-                    let entry = parse(&line)
-                        .filter(|(_, detail)| !noise(detail))
-                        .map(|(program, detail)| format!("{detail} ({program})"));
-                    if let Some(entry) = entry.filter(|entry| shown.insert(entry.clone())) {
+                let denial = parse(&line).filter(|(_, detail)| !noise(detail));
+                if live && let Some((program, detail)) = &denial {
+                    let entry = format!("{detail} ({program})");
+                    if shown.insert(entry.clone()) {
                         eprintln!("wicket: denied {entry}");
                     }
                 }
-                if let Ok(mut all) = sink.lock() {
-                    all.push(line);
+                if let Ok(mut guard) = lock.lock() {
+                    guard.lines.push(line);
+                    if denial.is_some() {
+                        guard.last_denial = Some(Instant::now());
+                    }
+                    cvar.notify_all();
                 }
+            }
+            if let Ok(mut guard) = lock.lock() {
+                guard.eof = true;
+                cvar.notify_all();
             }
         });
         // Denials before the subscription would be lost; a slow start only
@@ -75,22 +96,68 @@ impl Monitor {
         Ok(Self {
             tag,
             stream,
-            lines,
+            state,
             reader: Some(reader),
         })
     }
 
-    /// Distinct denials with how often each occurred, in first-seen order.
-    pub fn finish(mut self) -> Vec<(String, usize)> {
-        // Log delivery trails the event slightly.
-        thread::sleep(Duration::from_millis(400));
+    fn shutdown(&mut self) {
         let _ = self.stream.kill();
         let _ = self.stream.wait();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
-        let lines = self.lines.lock().map(|l| l.clone()).unwrap_or_default();
+    }
+
+    /// Stop the stream immediately when only subscription was being checked.
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    /// Distinct denials with how often each occurred, in first-seen order.
+    pub fn finish(mut self) -> Vec<(String, usize)> {
+        // Unified log delivery trails the event under load; stop shortly after
+        // a denial arrives, or after a bounded wait when none does.
+        const MAX_DRAIN: Duration = Duration::from_millis(2500);
+        const QUIET_AFTER_DENIAL: Duration = Duration::from_millis(400);
+
+        let exited = Instant::now();
+        let deadline = exited + MAX_DRAIN;
+        let state = self.state.clone();
+        let (lock, cvar) = &*state;
+        if let Ok(mut guard) = lock.lock() {
+            loop {
+                if guard.eof {
+                    break;
+                }
+                let target = match guard.last_denial {
+                    Some(seen) => deadline.min(exited.max(seen) + QUIET_AFTER_DENIAL),
+                    None => deadline,
+                };
+                let Some(wait) = target.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if wait.is_zero() {
+                    break;
+                }
+                guard = match cvar.wait_timeout(guard, wait) {
+                    Ok((guard, _)) => guard,
+                    Err(poisoned) => poisoned.into_inner().0,
+                };
+            }
+        }
+        self.shutdown();
+        let lines = lock
+            .lock()
+            .map(|guard| guard.lines.clone())
+            .unwrap_or_default();
         summarize(&lines)
+    }
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
