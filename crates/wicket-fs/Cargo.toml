@@ -1,0 +1,16 @@
+[package]
+name = "wicket-fs"
+description = "Temporary files and directories that remove themselves"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nix = { version = "0.31", features = ["fs", "feature"] }
+rustix = { version = "1", features = ["fs"] }

@@ -1,0 +1,69 @@
+(version 1)
+(deny default)
+(import "/System/Library/Sandbox/Profiles/dyld-support.sb")
+
+(allow process-fork)
+(allow signal process-info* (target same-sandbox))
+
+; Runtime files on the sealed OS volume. /System/Volumes/Data contains
+; user homes, so a recursive grant on /System would be too broad.
+(allow file-read* file-map-executable process-exec
+    (subpath "/bin") (subpath "/sbin")
+    (subpath "/usr/bin") (subpath "/usr/sbin") (subpath "/usr/lib")
+    (subpath "/usr/libexec") (subpath "/usr/share")
+    (subpath "/System/Library")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS/usr/lib"))
+; Rosetta loads this Apple-provided runtime for translated x86_64 children.
+(allow file-read* file-map-executable
+    (literal "/Library/Apple/usr/libexec/oah/libRosettaRuntime"))
+(allow file-read-metadata
+    (literal "/") (literal "/tmp") (literal "/var") (literal "/etc")
+    (literal "/System/Cryptexes/OS"))
+(allow file-read*
+    (literal "/private/var/select/sh")
+    (literal "/dev/urandom") (literal "/dev/random")
+    (literal "/dev/null") (literal "/dev/zero"))
+(allow file-write-data (literal "/dev/null") (literal "/dev/zero"))
+; Shell redirections such as "> /dev/stderr" duplicate a descriptor the
+; process already holds. They cannot open a new file.
+(allow file-read* file-write-data
+    (literal "/dev/stdin") (literal "/dev/stdout") (literal "/dev/stderr")
+    (regex #"^/dev/fd/[0-9]+$"))
+; getpwuid and os.userInfo() resolve the account through this service.
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo")
+    ; libnotify and os_log. Neither reaches files or the network.
+    (global-name "com.apple.system.notification_center")
+    (global-name "com.apple.system.logger")
+    (global-name "com.apple.logd")
+    ; com.apple.system.opendirectoryd.membership and com.apple.bsd.dirhelper
+    ; stay out. libc names the account's temporary and cache directories
+    ; under /var/folders from the identifier the first one returns. A command
+    ; here may not touch those directories, so Foundation and the compilers
+    ; would fail to write their temporary files and module caches. Without
+    ; the lookup they fall back to TMPDIR and HOME, which belong to the run.
+    ; Directory watching (fs.watch, chokidar, watchman, Rust notify). The
+    ; daemon reports only paths this process may already stat. Names of
+    ; short-lived files in the project's ancestor directories can show through.
+    (global-name "com.apple.FSEvents"))
+; libnotify reads its shared status page.
+(allow ipc-posix-shm-read-data (ipc-posix-name "apple.shm.notification_center"))
+; Named semaphores back Python multiprocessing locks and queues.
+(allow ipc-posix-sem)
+; Apple's curl (LibreSSL) exits at startup without its configuration, and
+; reads this public CA bundle instead of asking trustd.
+(allow file-read* (literal "/private/etc/ssl/openssl.cnf") (literal "/private/etc/ssl/cert.pem"))
+(allow sysctl-read
+    (sysctl-name-prefix "hw.") (sysctl-name-prefix "machdep.cpu.")
+    (sysctl-name "kern.hostname") (sysctl-name "kern.argmax") (sysctl-name "kern.ostype")
+    (sysctl-name "kern.osrelease") (sysctl-name "kern.osversion")
+    (sysctl-name "kern.osproductversion") (sysctl-name "kern.version")
+    (sysctl-name "kern.maxfilesperproc") (sysctl-name "kern.usrstack64")
+    (sysctl-name "kern.maxproc") (sysctl-name "kern.maxfiles") (sysctl-name "kern.ngroups")
+    (sysctl-name "kern.secure_kernel") (sysctl-name "kern.osvariant_status")
+    (sysctl-name "security.mac.lockdown_mode_state") (sysctl-name "sysctl.proc_cputype")
+    (sysctl-name "vm.loadavg"))
+(allow file-read* file-map-executable process-exec (subpath (param "PROJECT")) (subpath (param "SCRATCH")))
+(allow file-write* (subpath (param "SCRATCH")))
+(allow file-read-metadata
+    (path-ancestors (param "PROJECT")) (path-ancestors (param "SCRATCH")))

@@ -1,0 +1,53 @@
+# What `cargo deny check` holds the dependency graph to. Wicket runs on macOS
+# only, so dependencies that only other platforms pull in are left out.
+
+[graph]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+# The optional services and the fuzzing wrappers are part of what ships or
+# is tested, so their dependencies are checked too.
+all-features = true
+
+[advisories]
+# Every vulnerability, unmaintained crate and unsoundness notice in the
+# RustSec database fails the check. An exception goes in `ignore`, with the
+# advisory id and the reason it does not apply.
+unmaintained = "all"
+unsound = "all"
+yanked = "warn"
+ignore = [
+    # Stack exhaustion in `time`'s RFC 2822 parser. `time` comes in through
+    # rcgen (the egress proxy's per-run certificate authority) with only its
+    # `std` and `alloc` features, so the parser is not compiled at all. The
+    # fixed release, 0.3.47, needs Rust 1.88, past the workspace's
+    # rust-version of 1.85. Remove this once that moves.
+    { id = "RUSTSEC-2026-0009", reason = "time is built without its parsing feature; the fix needs Rust 1.88" },
+]
+
+[licenses]
+# The licenses the current tree needs, and no others. A dependency under a
+# new license fails the check until someone reads that license and adds it.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+]
+
+[licenses.private]
+# The workspace crates are not published; their own license is MIT, which is
+# allowed above anyway.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# The workspace crates refer to each other by path, which has no version.
+allow-wildcard-paths = true
+
+[sources]
+# crates.io only: no other registry and no git dependencies.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

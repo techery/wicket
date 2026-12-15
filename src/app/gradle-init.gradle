@@ -1,0 +1,18 @@
+// Use the project's selected javac via standard streams. Gradle's compiler
+// worker otherwise needs a TCP connection back to the build process.
+gradle.projectsEvaluated {
+    gradle.rootProject.allprojects {
+        def agent = System.getenv('WICKET_GRADLE_AGENT')
+        if (agent) {
+            tasks.withType(Test).configureEach {
+                jvmArgs(agent)
+            }
+        }
+        tasks.withType(JavaCompile).configureEach {
+            if (!options.forkOptions.executable) {
+                options.fork = true
+                options.forkOptions.executable = javaCompiler.get().executablePath.asFile.absolutePath
+            }
+        }
+    }
+}

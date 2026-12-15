@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request makes an older run moot.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: macOS
+    # Seatbelt exists only on macOS, and the tests start real sandboxed
+    # children. The Docker lab and the toolchain suites are `#[ignore]`.
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # Wicket runs only a Node it finds in mise's or nvm's install tree (see
+      # src/node.rs), and the tests that start node and npm need one there.
+      # The runner's own Node is elsewhere.
+      - name: Install Node where Wicket looks for it
+        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          mise_toml: |
+            [tools]
+            node = "24.22.3"
+      - name: Test
+        run: cargo test --locked --workspace
+      - name: Check without default features
+        run: cargo check --locked --no-default-features
+      - name: Check each optional feature alone
+        run: |
+          for feature in websocket postgres redis mongo; do
+            echo "::group::--features $feature"
+            cargo check --locked --no-default-features --features "$feature"
+            echo "::endgroup::"
+          done
+
+  deny:
+    name: cargo deny
+    # deny.toml holds the graph to the two macOS targets whatever the host,
+    # so the check needs no macOS runner.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-deny@0.22.2
+      - name: Check advisories, bans, licenses and sources
+        run: cargo deny --locked check
+
+  fuzz:
+    name: Fuzz
+    # Linux: the targets are parsers with no platform code, and the crates
+    # they reach build there. libFuzzer and AddressSanitizer are most at home
+    # on Linux, its runners start sooner, and the macOS runners stay free for
+    # the Seatbelt tests, which need them. The targets are also run on macOS
+    # by hand (tests/README.md).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # cargo-fuzz needs nightly. Naming it here also puts its version in the
+      # cache key, so a new nightly starts a fresh cache.
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the nightly toolchain
+        run: rustup toolchain install nightly --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked --version 0.13.2
+      - name: Build every target
+        run: cargo fuzz build
+      - name: Run each target for 30 seconds
+        run: |
+          for target in $(cargo fuzz list); do
+            echo "::group::$target"
+            cargo fuzz run "$target" -- -max_total_time=30 -timeout=10
+            echo "::endgroup::"
+          done
+      - name: Keep the inputs that failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore

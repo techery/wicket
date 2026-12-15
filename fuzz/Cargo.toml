@@ -1,0 +1,115 @@
+[package]
+name = "wicket-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# A workspace of its own: the main one builds no fuzz targets and needs no
+# nightly toolchain.
+[workspace]
+members = ["."]
+
+[dependencies]
+# Inputs for the targets to build: tokens, token answers, SCRAM salts.
+base64 = "0.22"
+libfuzzer-sys = "0.4"
+serde_json = "1"
+wicket-egress = { path = "../crates/wicket-egress", features = ["fuzzing"] }
+wicket-net = { path = "../crates/wicket-net" }
+wicket-service-postgres = { path = "../crates/wicket-service-postgres", features = ["fuzzing"] }
+wicket-service-redis = { path = "../crates/wicket-service-redis", features = ["fuzzing"] }
+
+[[bin]]
+name = "egress_first"
+path = "fuzz_targets/egress_first.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "egress_substitute"
+path = "fuzz_targets/egress_substitute.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "egress_request_rule"
+path = "fuzz_targets/egress_request_rule.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "egress_lists"
+path = "fuzz_targets/egress_lists.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "egress_mask"
+path = "fuzz_targets/egress_mask.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "egress_capture"
+path = "fuzz_targets/egress_capture.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "egress_sigv4"
+path = "fuzz_targets/egress_sigv4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "egress_edits"
+path = "fuzz_targets/egress_edits.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_host"
+path = "fuzz_targets/net_host.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "postgres_wire"
+path = "fuzz_targets/postgres_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "postgres_scram"
+path = "fuzz_targets/postgres_scram.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "redis_frame"
+path = "fuzz_targets/redis_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "egress_decider"
+path = "fuzz_targets/egress_decider.rs"
+test = false
+doc = false
+bench = false

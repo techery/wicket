@@ -1,0 +1,11 @@
+{
+  "lockfileVersion": 3,
+  "packages": {
+    "": {"name": "strict-preview", "version": "1.0.0", "dependencies": {"alias": "npm:pkg@1.0.0"}},
+    "node_modules/alias": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz",
+      "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    }
+  }
+}
